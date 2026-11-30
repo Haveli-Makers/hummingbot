@@ -63,6 +63,10 @@ TRADE_EVENT_TYPE = "new-trade"
 ORDER_UPDATE_EVENT_TYPE = "order-update"
 BALANCE_UPDATE_EVENT_TYPE = "balance-update"
 TRADE_UPDATE_EVENT_TYPE = "trade-update"
+# What account stream listeners (CoindcxExchange.add_account_stream_listener) are told each message is.
+ACCOUNT_STREAM_KINDS = {ORDER_UPDATE_EVENT_TYPE: "order", TRADE_UPDATE_EVENT_TYPE: "trade",
+                        BALANCE_UPDATE_EVENT_TYPE: "balance"}
+ACCOUNT_STREAM_RECONNECTED = "reconnected"
 
 ECODE_BINANCE = "B"
 ECODE_COINDCX = "I"

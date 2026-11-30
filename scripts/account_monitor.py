@@ -1,11 +1,14 @@
 """
 Account monitor: a bot that never places or cancels an order. It watches one exchange account and writes its
-balances, open orders, fills and market data to InfluxDB, for the dashboard's Account Monitoring page. It sees the
-whole account, whatever acts on it: other bots on the same account, or people.
+balances, orders, fills and market data to InfluxDB, for the dashboard's Account Monitoring page. It sees the whole
+account, whatever acts on it: other bots on the same account, or people.
+
+Where the connector passes on the account's private stream (CoinDCX), every order, trade and balance change is written
+as it arrives, and REST is read as a check every rest_check_interval seconds, at the start, and after the stream
+reconnects. Other exchanges are read over REST every update_interval seconds.
 
 Run it like any bot, with:
-- the account's API keys (`connect <exchange>`; an IP-bound CoinDCX key also needs the CoinDCX proxy support
-  from branch vinayak/cdx-updates);
+- the account's API keys (`connect <exchange>`; an IP-bound CoinDCX key also needs its proxy URL there);
 - the bot-monitoring settings in the environment: INFLUXDB_URL and INFLUXDB_TOKEN, optionally INFLUXDB_DATABASE.
 
     start --script account_monitor.py --conf conf_account_monitor_coindcx.yml
@@ -33,9 +36,13 @@ class AccountMonitorConfig(BaseClientModel):
     script_file_name: str = os.path.basename(__file__)
     account_name: str = Field("coindcx-main", description="The account's name on the Account Monitoring page")
     exchange: str = Field("coindcx")
-    trading_pairs: str = Field("ETH-INR", description="Comma-separated: markets for open orders and market data")
-    update_interval: float = Field(5.0, ge=1.0, description="Seconds between balance, open order and fill reads")
-    market_data_interval: float = Field(1.0, ge=1.0, description="Seconds between order book samples")
+    trading_pairs: str = Field("ETH-INR", description="Comma-separated: markets for orders and market data")
+    update_interval: float = Field(5.0, ge=1.0, description="Seconds between REST reads of balances, open orders and "
+                                                            "fills, for an exchange without an account stream")
+    rest_check_interval: float = Field(60.0, ge=10.0, description="With an account stream (CoinDCX): seconds between "
+                                                                  "REST reads that check what the stream said")
+    market_data_interval: float = Field(1.0, ge=1.0, description="Seconds between order book checks; a row is written "
+                                                                 "when the book changed")
     fills_lookback_hours: float = Field(24.0, ge=0.0, description="How far back to read fills when it starts")
 
     @field_validator("account_name")
@@ -57,7 +64,11 @@ class AccountMonitorConfig(BaseClientModel):
 
 
 class AccountMonitorScript(ScriptStrategyBase):
-    """Reads the account every update_interval seconds and samples the order books every market_data_interval."""
+    """
+    Follows the account's stream where there is one, reads it over REST every rest_check_interval (or every
+    update_interval without a stream, or at once after the stream reconnects), and checks the order books every
+    market_data_interval.
+    """
 
     @classmethod
     def init_markets(cls, config: AccountMonitorConfig):
@@ -75,6 +86,7 @@ class AccountMonitorScript(ScriptStrategyBase):
         else:
             self.logger().error("Account monitor: INFLUXDB_URL and INFLUXDB_TOKEN aren't set, so nothing is written. "
                                 "Set them (the api-server's `make monitoring` prints the token) and start again.")
+        self._started = False
         self._next_update = 0.0
         self._next_sample = 0.0
         self._update_task = None
@@ -83,15 +95,24 @@ class AccountMonitorScript(ScriptStrategyBase):
         if self._monitor is None:
             return
         self._writer.start()  # no-op once it runs
+        if not self._started:
+            self._started = True
+            if self._monitor.start():
+                self.logger().info("Account monitor: following the account's stream; REST check every "
+                                   f"{self.config.rest_check_interval:g} s.")
         now = self.current_timestamp
         if now >= self._next_sample:
             self._next_sample = now + self.config.market_data_interval
             self._monitor.sample_market()
-        if now >= self._next_update and (self._update_task is None or self._update_task.done()):
-            self._next_update = now + self.config.update_interval
+        due = now >= self._next_update or self._monitor.update_due
+        if due and (self._update_task is None or self._update_task.done()):
+            interval = self.config.rest_check_interval if self._monitor.uses_stream else self.config.update_interval
+            self._next_update = now + interval
             self._update_task = safe_ensure_future(self._monitor.update())
 
     async def on_stop(self):
+        if self._monitor is not None:
+            self._monitor.stop()
         if self._update_task is not None and not self._update_task.done():
             self._update_task.cancel()
         if self._writer is not None:
@@ -102,11 +123,16 @@ class AccountMonitorScript(ScriptStrategyBase):
                  f"pairs {', '.join(self.config.pairs())}. It never places or cancels orders."]
         if self._monitor is None:
             return "\n".join(lines + ["Not writing: INFLUXDB_URL and INFLUXDB_TOKEN aren't set."])
+        if self._monitor.uses_stream:
+            lines.append(f"Following the account's stream ({self._monitor.stream_messages} messages since the last "
+                         f"REST check, which runs every {self.config.rest_check_interval:g} s).")
+        else:
+            lines.append(f"Reading the account over REST every {self.config.update_interval:g} s.")
         last = self._monitor.last_update
         if not last:
-            return "\n".join(lines + ["No update yet."])
-        lines.append(f"Last update: {last.get('assets')} assets with a balance, {last.get('open_orders')} open orders, "
-                     f"{last.get('new_fills')} new fills; {self._writer.pending} rows waiting to be written.")
+            return "\n".join(lines + ["No REST read yet."])
+        lines.append(f"Last REST read: {last.get('assets')} assets with a balance, {last.get('open_orders')} open "
+                     f"orders, {last.get('new_fills')} new fills; {self._writer.pending} rows waiting to be written.")
         if last.get("error"):
             lines.append(f"Errors: {last['error']}")
         return "\n".join(lines)

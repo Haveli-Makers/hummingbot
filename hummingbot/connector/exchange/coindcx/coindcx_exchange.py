@@ -2,7 +2,7 @@ import asyncio
 import json
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from bidict import bidict
 
@@ -82,6 +82,7 @@ class CoindcxExchange(ExchangePyBase):
         self._stream_fills: Dict[str, Dict[str, list]] = {}
         self._stream_fill_tasks: Dict[str, asyncio.Task] = {}
         self._failed_network_checks = 0  # in a row: see NETWORK_CHECK_FAILURES_TO_REPORT
+        self._account_stream_listeners: List[Callable[[str, Dict[str, Any]], None]] = []
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     @staticmethod
@@ -594,75 +595,66 @@ class CoindcxExchange(ExchangePyBase):
 
     async def _user_stream_event_listener(self):
         """
-        Processes the events received from the exchange through the user stream.
-        Events include balance updates, order updates, and trade events.
+        Processes the events received from the exchange through the user stream: order updates, trade updates and
+        balance updates. Each message is passed to the account stream listeners first (add_account_stream_listener).
         """
+        names = {CONSTANTS.ORDER_UPDATE_EVENT_TYPE: "Order update", CONSTANTS.TRADE_UPDATE_EVENT_TYPE: "Trade update",
+                 CONSTANTS.BALANCE_UPDATE_EVENT_TYPE: "Balance update"}
         async for event_message in self._iter_user_event_queue():
             try:
                 event_type = event_message.get("event")
-
-                if event_type == CONSTANTS.ORDER_UPDATE_EVENT_TYPE:
-                    if "data" not in event_message:
-                        self.logger().warning(f"Order update event missing 'data' field: {event_message}")
+                name = names.get(event_type)
+                if name is None:
+                    continue
+                if "data" not in event_message:
+                    self.logger().warning(f"{name} event missing 'data' field: {event_message}")
+                    continue
+                data = event_message.get("data")
+                if isinstance(data, str):
+                    try:
+                        data = json.loads(data)
+                    except json.JSONDecodeError as e:
+                        self.logger().warning(f"Failed to parse {name.lower()} data: {e}")
                         continue
-                    order_data = event_message.get("data")
 
-                    if isinstance(order_data, str):
-                        try:
-                            order_data = json.loads(order_data)
-                        except json.JSONDecodeError as e:
-                            self.logger().warning(f"Failed to parse order update data: {e}")
-                            continue
-
-                    if isinstance(order_data, list):
-                        for order in order_data:
-                            await self._process_order_update(order)
+                for item in data if isinstance(data, list) else [data]:
+                    if isinstance(item, dict):
+                        self._tell_account_stream_listeners(CONSTANTS.ACCOUNT_STREAM_KINDS[event_type], item)
+                    if event_type == CONSTANTS.ORDER_UPDATE_EVENT_TYPE:
+                        await self._process_order_update(item)
+                    elif event_type == CONSTANTS.TRADE_UPDATE_EVENT_TYPE:
+                        await self._process_trade_update(item)
                     else:
-                        await self._process_order_update(order_data)
-
-                elif event_type == CONSTANTS.TRADE_UPDATE_EVENT_TYPE:
-                    if "data" not in event_message:
-                        self.logger().warning(f"Trade update event missing 'data' field: {event_message}")
-                        continue
-                    trade_data = event_message.get("data")
-
-                    if isinstance(trade_data, str):
-                        try:
-                            trade_data = json.loads(trade_data)
-                        except json.JSONDecodeError as e:
-                            self.logger().warning(f"Failed to parse trade update data: {e}")
-                            continue
-
-                    if isinstance(trade_data, list):
-                        for trade in trade_data:
-                            await self._process_trade_update(trade)
-                    else:
-                        await self._process_trade_update(trade_data)
-
-                elif event_type == CONSTANTS.BALANCE_UPDATE_EVENT_TYPE:
-                    if "data" not in event_message:
-                        self.logger().warning(f"Balance update event missing 'data' field: {event_message}")
-                        continue
-                    balance_data = event_message.get("data")
-
-                    if isinstance(balance_data, str):
-                        try:
-                            balance_data = json.loads(balance_data)
-                        except json.JSONDecodeError as e:
-                            self.logger().warning(f"Failed to parse balance update data: {e}")
-                            continue
-
-                    if isinstance(balance_data, list):
-                        for balance in balance_data:
-                            self._process_balance_update(balance)
-                    else:
-                        self._process_balance_update(balance_data)
+                        self._process_balance_update(item)
 
             except asyncio.CancelledError:
                 raise
             except Exception:
                 self.logger().error("Unexpected error in user stream listener loop.", exc_info=True)
                 await self._sleep(5.0)
+
+    def add_account_stream_listener(self, listener: Callable[[str, Dict[str, Any]], None]):
+        """
+        Has listener(kind, message) called with every message of the private stream, for the whole account and not
+        only this connector's orders: kind is "order", "trade" or "balance" and message is CoinDCX's, as sent (for
+        example an order update has "id", "client_order_id", "market", "side", "status", "price_per_unit",
+        "total_quantity", "remaining_quantity"; a trade update "o", "c", "t", "s", "p", "q", "T", "f"). After the
+        stream reconnects it is called with ("reconnected", {}): messages sent while it was down are lost, so a
+        listener should read the account over REST then. A listener must return quickly; an error it raises is logged
+        and the stream goes on.
+        """
+        self._account_stream_listeners.append(listener)
+
+    def remove_account_stream_listener(self, listener: Callable[[str, Dict[str, Any]], None]):
+        if listener in self._account_stream_listeners:
+            self._account_stream_listeners.remove(listener)
+
+    def _tell_account_stream_listeners(self, kind: str, message: Dict[str, Any]):
+        for listener in list(self._account_stream_listeners):
+            try:
+                listener(kind, message)
+            except Exception:
+                self.logger().error(f"An account stream listener failed on a {kind} message.", exc_info=True)
 
     async def _process_order_update(self, order_data: Dict[str, Any]):
         """
@@ -820,8 +812,9 @@ class CoindcxExchange(ExchangePyBase):
         """
         Reads over REST what the user stream may have missed while it reconnected: the balances, and the status and
         fills of the orders this connector tracks. CoinDCX doesn't resend stream messages, and while the stream is up
-        the regular REST check runs only every couple of minutes.
+        the regular REST check runs only every couple of minutes. Account stream listeners are told too.
         """
+        self._tell_account_stream_listeners(CONSTANTS.ACCOUNT_STREAM_RECONNECTED, {})
         try:
             await self._update_balances()
             await self._update_order_status()

@@ -66,34 +66,49 @@ unreachable, the newest 50,000 rows are kept and a warning is logged at most onc
 and records the whole account, whatever acts on it: any bot on that account, or a person. Stopping it cancels
 nothing, because hummingbot only cancels orders a strategy placed itself.
 
+It reads the account in one of two ways:
+- **From the account's private stream**, where the connector passes it on (`add_account_stream_listener`; CoinDCX
+  does). Every order, trade and balance change of the account is written as it arrives, including other bots'
+  orders. REST is read in full at the start, after the stream reconnects (messages sent while it was down are lost),
+  and every `rest_check_interval` as a check.
+- **Over REST alone** for other exchanges, every `update_interval`. Order changes are found by comparing reads.
+
 Its config, in `conf/scripts/<name>.yml`:
 
 | Field | Default | Meaning |
 |---|---|---|
 | `account_name` | `coindcx-main` | The account's name on the dashboard (letters, digits, `.`, `_`, `-`) |
 | `exchange` | `coindcx` | The connector |
-| `trading_pairs` | `ETH-INR` | Comma-separated pairs for open orders and market data |
-| `update_interval` | `5` | Seconds between reads of balances, open orders and fills |
-| `market_data_interval` | `1` | Seconds between order book samples |
+| `trading_pairs` | `ETH-INR` | Comma-separated pairs for orders and market data |
+| `update_interval` | `5` | Without an account stream: seconds between REST reads of balances, open orders and fills |
+| `rest_check_interval` | `60` | With an account stream: seconds between the REST reads that check it |
+| `market_data_interval` | `1` | Seconds between order book checks; a row is written when the book changed |
 | `fills_lookback_hours` | `24` | How far back it reads fills when it starts |
 
 To run it:
-1. `connect <exchange>` once. An IP-bound CoinDCX key also needs the CoinDCX proxy support from branch
-   `vinayak/cdx-updates`, which adds a proxy URL question to `connect`.
+1. `connect <exchange>` once. For an IP-bound CoinDCX key, give the proxy URL when `connect` asks for it.
 2. Set the `INFLUXDB_*` variables as above, then `./start`.
-3. `start --script account_monitor.py --conf <name>.yml`. `status` then shows its last read and any errors.
+3. `start --script account_monitor.py --conf <name>.yml`. `status` then shows how it reads the account, its last REST
+   read and any errors.
 
 What it writes (`hummingbot/remote_iface/account_monitor.py`), every row tagged `account` and `exchange`:
 
 | Table | What |
 |---|---|
-| `account_balance` | total and available per asset. An asset that empties gets one zero row. |
-| `account_open_order` | every open order on the account, read from the exchange |
-| `account_fill` | each new trade from the exchange's trade history. A restart rewrites the same rows, so nothing is counted twice. |
-| `account_update` | one row per read: what worked, counts, errors |
-| `market` | best bid and ask, mid, spread, depth within 1% of mid, seconds since the book last changed (`source=account_monitor`) |
+| `account_balance` | total and available per asset: on every balance message, and for every asset at each REST read. An asset that empties gets one zero row. |
+| `account_order` | a row each time an order of a watched pair is seen to change: seen open, filled in part, repriced, closed. Fields `order_id`, `client_order_id`, `status`, `price`, `amount`, `filled`, `avg_price`, `created_ms`, `source` (stream, rest or refresh); tags `pair` and `side`. A closed order has the exchange's status (filled, cancelled, ...), or `closed` when a REST read no longer lists it. An order still open after 30 minutes gets a refresh row. |
+| `account_fill` | each trade, from the stream (with its fee) or the REST trade history, at the trade's own time. Writing it again overwrites it, so nothing is counted twice. |
+| `account_update` | one row per REST read: what worked, counts, errors, `mode` (stream or rest), and the stream messages and reconnects since the previous read |
+| `market` | when the order book changes, and at least every 10 s: best bid and ask, mid, spread, depth within 1% of mid, seconds since the book last changed (`source=account_monitor`) |
+
+Before 29 Nov 2026 open orders were written as `account_open_order` snapshots, one per read. The api-server still
+reads those for older data.
+
+A busy account means many rows. The production CoinDCX account sends about 4 order and 2 balance messages a second:
+about 0.5 million rows a day. If that ever weighs on InfluxDB, order rows can be capped at one per order per second.
 
 Exchange support:
+- The account stream needs the connector's `add_account_stream_listener()`, which only CoinDCX has so far.
 - Open orders need the connector's `get_open_orders()`, which only CoinDCX has so far.
 - Fills need `get_all_account_trades()`: CoinDCX, WazirX, CSX, CoinSwitch, Zebpay and CoinEx have it.
 - Balances and market data work with any connector.
@@ -101,11 +116,9 @@ Exchange support:
 ## Things to know
 
 - **Reads share the key's rate limits.** The monitor's reads count against the same key as anything else using it.
-  Use a read-only key if the exchange offers one, and keep `update_interval` at 5 s or more.
+  Use a read-only key if the exchange offers one (CoinDCX doesn't), and keep `update_interval` at 5 s or more.
 - **Never trade with a monitoring account's keys.** While `conf/connectors/<exchange>.yml` holds a production
   account's keys, any strategy started on that exchange trades on that account.
-- **CoinDCX market data.** Until the CoinDCX order book fix (PR #67) is merged, CoinDCX's book freezes at its first
-  snapshot, so the monitor's CoinDCX market data goes flat. Balances, orders and fills are not affected.
 - **The token is an admin token.** InfluxDB 3 Core has no scoped tokens. Keep InfluxDB on the private machine or
   network, and the token out of shared files.
 - **One name per bot.** Rows are tagged with `instance_id`, so two bots with the same one mix their data.

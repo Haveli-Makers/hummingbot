@@ -33,6 +33,11 @@ TRADE_HISTORY_ACCOUNT_PATH_URL = "/exchange/v1/orders/trade_history"
 ORDER_EDIT_PATH_URL = "/exchange/v1/orders/edit"
 
 WS_HEARTBEAT_TIME_INTERVAL = 30
+# Seconds between the connector's REST checks of the account while the private stream is up: balances, and the status
+# and fills of the orders it tracks. The stream is the main source; this bounds how long a message it missed stays
+# unnoticed (CoinDCX doesn't resend them). When the stream has been silent for a minute the check runs every 5 s, and
+# after a reconnect it runs at once.
+REST_CHECK_INTERVAL = 60.0
 # Levels per side on the "{pair}@orderbook@{depth}" channel. CoinDCX offers 10, 20 and 50; 50 matches the REST book.
 ORDER_BOOK_DEPTH = 50
 

@@ -439,6 +439,29 @@ class CoindcxUserStreamLivenessTests(IsolatedAsyncioWrapperTestCase):
         stream._last_recv_time = now - 90  # nothing for a minute and a half: the stream may be gone
         self.assertEqual(exchange.SHORT_POLL_INTERVAL, exchange._get_poll_interval(now))
 
+    def test_the_account_is_checked_over_rest_every_minute_while_the_stream_is_up(self):
+        exchange = CoindcxExchange(coindcx_api_key="", coindcx_api_secret="", trading_pairs=["ETH-INR"])
+        stream = exchange._user_stream_tracker.data_source
+        now = 1795675620.0
+
+        stream._last_recv_time = now - CONSTANTS.WS_HEARTBEAT_TIME_INTERVAL  # the last ping
+        self.assertEqual(60.0, CONSTANTS.REST_CHECK_INTERVAL)
+        self.assertEqual(CONSTANTS.REST_CHECK_INTERVAL, exchange._get_poll_interval(now))
+
+    def test_a_rest_check_starts_once_a_minute_while_the_stream_is_up(self):
+        exchange = CoindcxExchange(coindcx_api_key="", coindcx_api_secret="", trading_pairs=["ETH-INR"])
+        stream = exchange._user_stream_tracker.data_source
+        start = 1795675620  # a whole minute
+        exchange._last_timestamp = start
+        checks = []
+        for second in range(1, 181):  # three minutes of one-second ticks, the stream heard from all along
+            stream._last_recv_time = start + second
+            exchange.tick(start + second)
+            if exchange._poll_notifier.is_set():  # what starts the status polling loop's REST reads
+                checks.append(second)
+                exchange._poll_notifier.clear()
+        self.assertEqual([60, 120, 180], checks)
+
     async def test_a_reconnect_has_the_connector_catch_up_over_rest(self):
         connector = MagicMock()
         connector._sync_after_user_stream_gap = AsyncMock()

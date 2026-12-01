@@ -41,6 +41,8 @@ class CoindcxExchange(ExchangePyBase):
     """
 
     UPDATE_ORDER_STATUS_MIN_INTERVAL = 10.0
+    # The REST check while the private stream is up (hummingbot's default is 120 s): see CONSTANTS.REST_CHECK_INTERVAL.
+    LONG_POLL_INTERVAL = CONSTANTS.REST_CHECK_INTERVAL
     # A fill is recorded once per trade id, so it must be recorded with its fee the first time. The stream host this
     # connector uses (CONSTANTS.WSS_URL) sends the fee ("f") in its trade updates; the older host sent only "T", "c",
     # "m", "o", "p", "q", "s" and "t" (both seen live on 28 Nov 2026). A fill the stream reports without a fee is read
@@ -812,7 +814,8 @@ class CoindcxExchange(ExchangePyBase):
         """
         Reads over REST what the user stream may have missed while it reconnected: the balances, and the status and
         fills of the orders this connector tracks. CoinDCX doesn't resend stream messages, and while the stream is up
-        the regular REST check runs only every couple of minutes. Account stream listeners are told too.
+        the regular REST check runs only once a minute (CONSTANTS.REST_CHECK_INTERVAL). Account stream listeners are
+        told too.
         """
         self._tell_account_stream_listeners(CONSTANTS.ACCOUNT_STREAM_RECONNECTED, {})
         try:

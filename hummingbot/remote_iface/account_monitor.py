@@ -28,9 +28,6 @@ Tables:
     market            per pair, when its order book changes, and every MARKET_HEARTBEAT_S while it doesn't: best bid
                       and ask, mid, spread %, quote depth within 1% of mid, and book_age_s (seconds since the book last
                       changed), tagged source=account_monitor.
-
-Until 29 Nov 2026 open orders were written as account_open_order snapshots, one per read; the api-server still reads
-those for older data.
 """
 import asyncio
 import logging
@@ -257,7 +254,7 @@ class AccountMonitor:
 
     async def _write_balances(self, errors: List[str]) -> Tuple[bool, Optional[int]]:
         try:
-            # Fresh from the exchange: with its user stream up, the connector itself refreshes only every 2 minutes.
+            # Fresh from the exchange: with its user stream up, the connector refreshes only every minute or two.
             await self._connector._update_balances()
         except Exception as e:
             errors.append(f"balances: {e}")
@@ -293,7 +290,8 @@ class AccountMonitor:
         for order in orders:
             if order.trading_pair not in self._pairs:
                 continue
-            state = {"order_id": str(order.exchange_order_id or ""), "client_order_id": str(order.client_order_id or ""),
+            state = {"order_id": str(order.exchange_order_id or ""),
+                     "client_order_id": str(order.client_order_id or ""),
                      "pair": order.trading_pair, "side": "BUY" if order.is_buy else "SELL",
                      "status": str(order.status or "open").lower(), "price": rounded(number(order.price)),
                      "amount": rounded(number(order.amount)), "filled": rounded(number(order.executed_amount)),

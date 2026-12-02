@@ -29,7 +29,8 @@ class CoindcxOpenOrdersTests(IsolatedAsyncioWrapperTestCase):
                 "side": "sell", "status": "partially_filled", "total_quantity": "0.001", "remaining_quantity": "0.001",
                 "price_per_unit": "9000000", "created_at": 1795675620118}]},
         }
-        self.exchange._api_post = AsyncMock(side_effect=lambda path_url, data, is_auth_required: responses[data["market"]])
+        self.exchange._api_post = AsyncMock(
+            side_effect=lambda path_url, data, is_auth_required: responses[data["market"]])
 
         orders = await self.exchange.get_open_orders()
 

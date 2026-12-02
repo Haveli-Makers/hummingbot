@@ -349,8 +349,9 @@ class InfluxDBSink(PyTimeIterator):
                      "price": order.price, "amount": order.amount, "filled": order.executed_amount_base,
                      "age_s": now - order.creation_timestamp if order.creation_timestamp else None}
                     for order in tracked.values() if order.is_open]
-        return [{"order_id": order.client_order_id, "pair": order.trading_pair, "side": "BUY" if order.is_buy else "SELL",
-                 "price": order.price, "amount": order.quantity, "filled": getattr(order, "filled_quantity", 0)}
+        return [{"order_id": order.client_order_id, "pair": order.trading_pair,
+                 "side": "BUY" if order.is_buy else "SELL", "price": order.price, "amount": order.quantity,
+                 "filled": getattr(order, "filled_quantity", 0)}
                 for order in getattr(connector, "limit_orders", None) or []]  # paper trade
 
     def _write_controllers(self, now_ns: int):

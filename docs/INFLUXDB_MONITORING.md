@@ -101,22 +101,21 @@ What it writes (`hummingbot/remote_iface/account_monitor.py`), every row tagged 
 | `account_update` | one row per REST read: what worked, counts, errors, `mode` (stream or rest), and the stream messages and reconnects since the previous read |
 | `market` | when the order book changes, and at least every 10 s: best bid and ask, mid, spread, depth within 1% of mid, seconds since the book last changed (`source=account_monitor`) |
 
-Before 29 Nov 2026 open orders were written as `account_open_order` snapshots, one per read. The api-server still
-reads those for older data.
-
-A busy account means many rows. The production CoinDCX account sends about 4 order and 2 balance messages a second:
-about 0.5 million rows a day. If that ever weighs on InfluxDB, order rows can be capped at one per order per second.
+A busy account means many rows. The production CoinDCX account sends about 4 to 7 order and 2 to 3 balance messages a
+second: 0.5 to 0.9 million rows a day. If that ever weighs on InfluxDB, order rows can be capped at one per order per
+second.
 
 Exchange support:
 - The account stream needs the connector's `add_account_stream_listener()`, which only CoinDCX has so far.
-- Open orders need the connector's `get_open_orders()`, which only CoinDCX has so far.
+- Open orders need the connector's `get_open_orders()`. CoinDCX spot has it (tested). CoinDCX perpetual and NDAX
+  have it too, but haven't been tried with the monitor.
 - Fills need `get_all_account_trades()`: CoinDCX, WazirX, CSX, CoinSwitch, Zebpay and CoinEx have it.
 - Balances and market data work with any connector.
 
 ## Things to know
 
 - **Reads share the key's rate limits.** The monitor's reads count against the same key as anything else using it.
-  Use a read-only key if the exchange offers one (CoinDCX doesn't), and keep `update_interval` at 5 s or more.
+  Use a read-only key if the exchange offers one, and keep `update_interval` at 5 s or more.
 - **Never trade with a monitoring account's keys.** While `conf/connectors/<exchange>.yml` holds a production
   account's keys, any strategy started on that exchange trades on that account.
 - **The token is an admin token.** InfluxDB 3 Core has no scoped tokens. Keep InfluxDB on the private machine or
@@ -128,12 +127,15 @@ Exchange support:
 - `hummingbot/remote_iface/influxdb.py`: settings, line protocol, the writer and the bot sink.
 - `hummingbot/remote_iface/account_monitor.py` and `scripts/account_monitor.py`: the account monitor.
 - `hummingbot/core/trading_core.py`: starts and stops the sink with the strategy.
-- `hummingbot/connector/exchange/coindcx/coindcx_exchange.py`: `get_open_orders()`.
+- `hummingbot/connector/exchange/coindcx/coindcx_exchange.py`: `add_account_stream_listener()`, `get_open_orders()`,
+  and the REST check every 60 s while the private stream is up (`REST_CHECK_INTERVAL`).
 - Tests:
   - `test/hummingbot/remote_iface/test_influxdb.py`
   - `test/hummingbot/remote_iface/test_account_monitor.py`
   - `test/hummingbot/core/test_trading_core.py`
   - `test/hummingbot/connector/exchange/coindcx/test_coindcx_open_orders.py`
+  - `test/hummingbot/connector/exchange/coindcx/test_coindcx_stream_parsing.py` (the account stream listener and the
+    REST check)
 
 ## Troubleshooting
 

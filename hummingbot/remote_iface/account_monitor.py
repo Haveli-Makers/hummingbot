@@ -7,10 +7,17 @@ account whatever acts on it: other bots on the same account, or people. Every ac
 (a name from the script's config) and an `exchange` tag.
 
 How it reads the account:
-- From the account's private stream, when the connector passes it on (add_account_stream_listener; CoinDCX does):
-  every order, trade and balance message is written as it arrives. REST is read in full at the start, after the
-  stream reconnects (messages sent while it was down are lost) and every REST check interval (default 60 s).
+- From the account's private stream, when the connector passes it on (add_account_stream_listener; CoinDCX and
+  WazirX do): every order, trade and balance message is written as it arrives. Where the connector's trade history is
+  complete (get_account_fills: WazirX), a trade message instead has REST read at once, which writes the fill with what
+  the stream leaves out (WazirX's TDS). REST is read in full at the start, after the stream reconnects (messages sent
+  while it was down are lost) and every REST check interval (default 60 s).
 - Otherwise from REST alone, every update interval (default 5 s); order changes are found by comparing reads.
+
+What it needs from the connector: _update_balances() (raising when the read fails), get_open_orders() (every open
+order of the account, whoever placed it), and the account's trade history: get_account_fills(since_ms) when the
+connector has it (every fill since then, complete, in the words below: WazirX), otherwise get_all_account_trades()
+read a page at a time (CoinDCX).
 
 Tables:
     account_balance   per asset: total and available, on every balance message, and for every asset at each REST
@@ -21,8 +28,9 @@ Tables:
                       order's status is the exchange's (filled, cancelled, ...), or "closed" when a REST read no longer
                       lists it. An order still open after OPEN_ORDER_REFRESH_S gets a refresh row, so that a short
                       window always finds every open order.
-    account_fill      each trade, at the trade's own time. Writing a trade again overwrites it: nothing is counted
-                      twice.
+    account_fill      each trade, at the trade's own time: order_id, price, amount, quote_amount and fee, and where
+                      the exchange gives them fee_asset, and tds and tds_asset (the tax WazirX withholds on sells);
+                      tagged pair, side and trade_id. Writing a trade again overwrites it: nothing is counted twice.
     account_update    one row per REST read: which reads worked (balances_ok, orders_ok, fills_ok), counts, errors,
                       the mode (stream or rest), and the stream messages and reconnects since the previous read.
     market            per pair, when its order book changes, and every MARKET_HEARTBEAT_S while it doesn't: best bid
@@ -43,6 +51,9 @@ logger = logging.getLogger(__name__)
 
 TRADE_PAGES_PER_UPDATE = 10
 TIME_KEYS = ("timestamp", "time", "created_at")  # a trade's time, in epoch ms or s, by exchange
+# get_account_fills is asked for this much before the newest fill written: the pairs are read one after another, so a
+# fill can land in a second that another pair's newer fill already moved the cursor past.
+FILL_OVERLAP_MS = 60_000
 OPEN_STATUSES = {"init", "open", "partially_filled", "untriggered"}
 CLOSED_STATUS = "closed"  # a REST read no longer lists the order, and no stream message said how it ended
 OPEN_ORDER_REFRESH_S = 30 * 60
@@ -196,20 +207,34 @@ class AccountMonitor:
             filled = max(amount - remaining - (as_float(first(message, "cancelled_quantity")) or 0.0), 0.0)
         else:
             filled = as_float(first(message, "filled", "executed_amount"))
+        order_id = str(first(message, "id", "order_id") or "")
+        status = str(first(message, "status") or "").lower()
+        created_ms = int(epoch_ms(first(message, "created_at")) or 0)
+        if (not created_ms and status in OPEN_STATUSES and not filled
+                and order_id not in self._orders and order_id not in self._closed):
+            # The first message of an open, unfilled order the monitor didn't know: it was just placed, so its update
+            # time is its creation time. (WazirX's order messages don't say when the order was created.)
+            created_ms = int(epoch_ms(first(message, "updated_at")) or 0)
         self._observe_order({
-            "order_id": str(first(message, "id", "order_id") or ""),
+            "order_id": order_id,
             "client_order_id": str(first(message, "client_order_id") or ""),
             "pair": pair,
             "side": str(first(message, "side") or "").upper(),
-            "status": str(first(message, "status") or "").lower(),
+            "status": status,
             "price": rounded(as_float(first(message, "price_per_unit", "price"))),
             "amount": rounded(amount),
             "filled": rounded(filled),
             "avg_price": rounded(as_float(first(message, "avg_price"))),
-            "created_ms": int(epoch_ms(first(message, "created_at")) or 0),
+            "created_ms": created_ms,
         }, "stream", received)
 
     async def _on_trade_message(self, message: Dict[str, Any]):
+        if getattr(self._connector, "get_account_fills", None) is not None:
+            # The connector's trade history is complete and has what the stream leaves out (WazirX's TDS): the REST
+            # read due now writes this fill. Writing it from here too would count it twice if the stream's trade ids
+            # weren't the history's.
+            self.update_due = True
+            return
         trade_id, order_id = first(message, "t", "id", "trade_id"), first(message, "o", "order_id")
         side = self._sides.get(str(order_id)) if order_id is not None else None
         fee = as_float(first(message, "f", "fee_amount", "fee"))
@@ -290,11 +315,15 @@ class AccountMonitor:
         for order in orders:
             if order.trading_pair not in self._pairs:
                 continue
+            filled = rounded(number(order.executed_amount))
+            status = str(order.status or "").lower()
+            if status not in OPEN_STATUSES:  # listed, so open, whatever the exchange calls it
+                status = "partially_filled" if filled else "open"
             state = {"order_id": str(order.exchange_order_id or ""),
                      "client_order_id": str(order.client_order_id or ""),
                      "pair": order.trading_pair, "side": "BUY" if order.is_buy else "SELL",
-                     "status": str(order.status or "open").lower(), "price": rounded(number(order.price)),
-                     "amount": rounded(number(order.amount)), "filled": rounded(number(order.executed_amount)),
+                     "status": status, "price": rounded(number(order.price)),
+                     "amount": rounded(number(order.amount)), "filled": filled,
                      "avg_price": None, "created_ms": int(order.time or 0)}
             listed.add(state["order_id"])
             self._observe_order(state, "rest", now)
@@ -308,6 +337,9 @@ class AccountMonitor:
         return True, len(self._orders)
 
     async def _write_fills(self, errors: List[str]) -> Tuple[bool, Optional[int]]:
+        get_fills = getattr(self._connector, "get_account_fills", None)
+        if get_fills is not None:
+            return await self._write_account_fills(get_fills, errors)
         get_trades = getattr(self._connector, "get_all_account_trades", None)
         if get_trades is None:
             self._warn_once("fills", f"{self._connector.name} can't read the account's trade history yet, so the "
@@ -329,8 +361,27 @@ class AccountMonitor:
             return False, written
         return True, written
 
-    async def _write_fill(self, raw: Dict[str, Any]) -> int:
-        """Writes one trade from the REST trade history unless it was written already; returns 1 when written."""
+    async def _write_account_fills(self, get_fills: Any, errors: List[str]) -> Tuple[bool, Optional[int]]:
+        """
+        Fills from a connector that reads its trade history completely (get_account_fills): one call returns every
+        fill since FILL_OVERLAP_MS before the newest one written. Fills written already are skipped by trade id.
+        """
+        written = 0
+        try:
+            fills = await get_fills(since_ms=max(self._fills_since_ms - FILL_OVERLAP_MS, 0)) or []
+            for fill in sorted(fills, key=lambda item: epoch_ms(first(item, *TIME_KEYS)) or 0):
+                written += await self._write_fill(fill, complete=True)
+        except Exception as e:
+            errors.append(f"fills: {e}")
+            return False, written
+        return True, written
+
+    async def _write_fill(self, raw: Dict[str, Any], complete: bool = False) -> int:
+        """
+        Writes one trade from the REST trade history unless it was written already; returns 1 when written. From
+        get_account_fills (complete) only the trade id tells what was written; a page of get_all_account_trades is
+        also placed by its time.
+        """
         trade_id = first(raw, "id", "trade_id", "tradeId")
         at_ms = as_float(first(raw, *TIME_KEYS))
         price, amount = as_float(first(raw, "price")), as_float(first(raw, "quantity", "qty", "amount"))
@@ -338,16 +389,24 @@ class AccountMonitor:
             return 0
         at_ms = at_ms if at_ms > 1e11 else at_ms * 1000
         trade_id, ms = str(trade_id), int(at_ms)
-        if ms < self._fills_since_ms or (ms == self._fills_since_ms and trade_id in self._fills_at_since):
+        if complete:
+            self._fills_since_ms = max(self._fills_since_ms, ms)
+        else:
+            if ms < self._fills_since_ms or (ms == self._fills_since_ms and trade_id in self._fills_at_since):
+                return 0
+            if ms > self._fills_since_ms:
+                self._fills_since_ms, self._fills_at_since = ms, set()
+            self._fills_at_since.add(trade_id)
+        if trade_id in self._written_trades:  # from the stream, or an earlier read
             return 0
-        if ms > self._fills_since_ms:
-            self._fills_since_ms, self._fills_at_since = ms, set()
-        self._fills_at_since.add(trade_id)
-        if trade_id in self._written_trades:  # from the stream
-            return 0
-        self._write_fill_row(trade_id, await self._trading_pair(first(raw, "symbol", "market", "pair")),
-                             str(first(raw, "side") or "").upper(), str(first(raw, "order_id", "orderId") or ""),
-                             price, amount, as_float(first(raw, "fee_amount", "fee", "commission")), at_ms)
+        pair = first(raw, "trading_pair") or await self._trading_pair(first(raw, "symbol", "market", "pair"))
+        extra = {"fee_asset": str(first(raw, "fee_asset") or "").upper() or None,
+                 "tds": as_float(first(raw, "tds")),
+                 "tds_asset": str(first(raw, "tds_asset") or "").upper() or None}
+        self._write_fill_row(trade_id, str(pair), str(first(raw, "side") or "").upper(),
+                             str(first(raw, "order_id", "orderId") or ""), price, amount,
+                             as_float(first(raw, "fee_amount", "fee", "commission")), at_ms,
+                             quote_amount=as_float(first(raw, "quote_amount")), extra=extra)
         return 1
 
     async def _trading_pair(self, symbol: Any) -> str:
@@ -374,8 +433,12 @@ class AccountMonitor:
                 return False  # its end was written already
             if source == "rest" and now - self._closed[order_id] < CLOSED_MEMORY_S:
                 return False  # a REST read older than the stream message that closed it
+        if known is not None and not state.get("created_ms") and known.get("created_ms"):
+            state = {**state, "created_ms": known["created_ms"]}  # a stream message may not say
         changed = known is None or any(known.get(key) != state.get(key)
                                        for key in ("status", "price", "amount", "filled"))
+        # A creation time learned later (REST lists an order first seen on the stream) gets a row too.
+        changed = changed or (bool(state.get("created_ms")) and not known.get("created_ms"))
         if changed:
             self._write_order(state, source)
         if is_open:
@@ -399,11 +462,15 @@ class AccountMonitor:
                                  {"total": total, "available": available}, self._next_ns()))
 
     def _write_fill_row(self, trade_id: str, pair: str, side: str, order_id: str, price: float, amount: float,
-                        fee: Optional[float], at_ms: float):
+                        fee: Optional[float], at_ms: float, quote_amount: Optional[float] = None,
+                        extra: Optional[Dict[str, Any]] = None):
+        """`extra`: fee_asset, tds and tds_asset, written when the exchange gives them."""
         self._written_trades.put(trade_id, at_ms)
+        fields = {"order_id": order_id, "price": price, "amount": amount,
+                  "quote_amount": price * amount if quote_amount is None else quote_amount, "fee": fee}
+        fields.update({key: value for key, value in (extra or {}).items() if value is not None})
         self._writer.add(to_line(
-            "account_fill", {**self._tags, "pair": pair, "side": side, "trade_id": trade_id},
-            {"order_id": order_id, "price": price, "amount": amount, "quote_amount": price * amount, "fee": fee},
+            "account_fill", {**self._tags, "pair": pair, "side": side, "trade_id": trade_id}, fields,
             int(at_ms * 1_000_000)))
 
     def _next_ns(self) -> int:

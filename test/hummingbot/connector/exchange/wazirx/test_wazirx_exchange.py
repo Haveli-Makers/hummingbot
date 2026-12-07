@@ -818,8 +818,8 @@ class WazirxExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests)
     @pytest.mark.asyncio
     async def test_update_balances_exception(self):
         self.exchange._web_assistants_factory.build_rest_assistant = lambda: DummyRA(exc=Exception("boom"))
-        await self.exchange._update_balances()
-        # Logger error is called, balances not updated
+        with pytest.raises(Exception):  # raised to the caller, which logs it and tries again
+            await self.exchange._update_balances()
 
     @pytest.mark.asyncio
     async def test_place_order_exception(self):
@@ -931,32 +931,38 @@ async def test_format_trading_rules_with_dict_input():
 
 @pytest.mark.asyncio
 async def test_get_last_traded_prices_list_response():
-    """Test that list responses are not processed (only dict responses are supported)."""
-    exchange = WazirxExchange("k", "s", trading_pairs=["BTC-USDT"])
-    resp = [{"lastPrice": "123.45"}]
+    """One read of every market's ticker (tickers/24hr) answers for every pair."""
+    exchange = WazirxExchange("k", "s", trading_pairs=["BTC-USDT", "ETH-INR"])
+    resp = [{"symbol": "btcusdt", "lastPrice": "123.45"}, {"symbol": "ethinr", "lastPrice": "250000.0"},
+            {"symbol": "xrpinr", "lastPrice": "50.0"}]
     exchange._web_assistants_factory = DummyFactory(resp=resp)
 
-    prices = await exchange.get_last_traded_prices(["BTC-USDT"])
-    assert prices.get("BTC-USDT", 0.0) == 0.0
+    prices = await exchange.get_last_traded_prices(["BTC-USDT", "ETH-INR"])
+    assert prices == {"BTC-USDT": 123.45, "ETH-INR": 250000.0}
 
 
 @pytest.mark.asyncio
-async def test_get_last_traded_prices_dict_response():
+async def test_get_last_traded_prices_raises_on_a_bad_response_or_a_missing_pair():
+    """Never a price of 0 for a pair it couldn't read: OrderBookTracker would take it for the last trade."""
     exchange = WazirxExchange("k", "s", trading_pairs=["BTC-USDT"])
-    resp = {"lastPrice": "200.0"}
-    exchange._web_assistants_factory = DummyFactory(resp=resp)
+    exchange._web_assistants_factory = DummyFactory(resp={"lastPrice": "200.0"})
+    with pytest.raises(IOError):
+        await exchange.get_last_traded_prices(["BTC-USDT"])
 
-    prices = await exchange.get_last_traded_prices(["BTC-USDT"])
-    assert prices["BTC-USDT"] == 200.0
+    exchange._web_assistants_factory = DummyFactory(resp=[{"symbol": "ethinr", "lastPrice": "1.0"},
+                                                          {"symbol": "btcusdt", "lastPrice": ""}])
+    with pytest.raises(KeyError):
+        await exchange.get_last_traded_prices(["BTC-USDT"])
 
 
 @pytest.mark.asyncio
 async def test_get_last_traded_prices_handles_exceptions():
+    """A failed read raises (OrderBookTracker logs it and tries again later) instead of answering 0."""
     exchange = WazirxExchange("k", "s", trading_pairs=["BTC-USDT"])
     exchange._web_assistants_factory = DummyFactory(resp=None, raise_exc=True)
 
-    prices = await exchange.get_last_traded_prices(["BTC-USDT"])
-    assert prices["BTC-USDT"] == 0.0
+    with pytest.raises(Exception, match="dummy error"):
+        await exchange.get_last_traded_prices(["BTC-USDT"])
 
 
 @pytest.mark.asyncio

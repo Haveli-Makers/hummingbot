@@ -47,6 +47,23 @@ def wazirx_pair_to_hb_pair(symbol: str) -> str:
     return s
 
 
+def stream_symbol(hb_pair: str) -> str:
+    """WazirX's lowercase symbol for a trading pair, as REST and the websocket streams use it: "BTC-INR" is "btcinr"."""
+    return hb_pair.replace("-", "").lower()
+
+
+def exchange_time_seconds(value) -> Optional[float]:
+    """
+    A WazirX time as epoch seconds, or None if it isn't a number. WazirX sends most times in milliseconds, but the
+    order book stream's "E" in seconds.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number / 1e3 if number > 1e11 else number
+
+
 def hb_pair_to_wazirx_symbol(hb_pair: str) -> str:
     """
     Convert Hummingbot trading pair format to WazirX symbol format.

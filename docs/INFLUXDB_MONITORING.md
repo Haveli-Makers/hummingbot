@@ -68,9 +68,11 @@ nothing, because hummingbot only cancels orders a strategy placed itself.
 
 It reads the account in one of two ways:
 - **From the account's private stream**, where the connector passes it on (`add_account_stream_listener`; CoinDCX
-  does). Every order, trade and balance change of the account is written as it arrives, including other bots'
-  orders. REST is read in full at the start, after the stream reconnects (messages sent while it was down are lost),
-  and every `rest_check_interval` as a check.
+  and WazirX do). Every order, trade and balance change of the account is written as it arrives, including other
+  bots' orders. On WazirX a trade instead has REST read at once, and the fill is written from the trade history, with
+  the TDS the stream leaves out. REST is read in full at the start, after the stream reconnects (messages sent while
+  it was down are lost), and every `rest_check_interval` as a check. A read the stream asks for (a reconnect, a WazirX
+  trade) starts at least 5 s after the last one, so a busy account doesn't have REST read every second.
 - **Over REST alone** for other exchanges, every `update_interval`. Order changes are found by comparing reads.
 
 Its config, in `conf/scripts/<name>.yml`:
@@ -97,7 +99,7 @@ What it writes (`hummingbot/remote_iface/account_monitor.py`), every row tagged 
 |---|---|
 | `account_balance` | total and available per asset: on every balance message, and for every asset at each REST read. An asset that empties gets one zero row. |
 | `account_order` | a row each time an order of a watched pair is seen to change: seen open, filled in part, repriced, closed. Fields `order_id`, `client_order_id`, `status`, `price`, `amount`, `filled`, `avg_price`, `created_ms`, `source` (stream, rest or refresh); tags `pair` and `side`. A closed order has the exchange's status (filled, cancelled, ...), or `closed` when a REST read no longer lists it. An order still open after 30 minutes gets a refresh row. |
-| `account_fill` | each trade, from the stream (with its fee) or the REST trade history, at the trade's own time. Writing it again overwrites it, so nothing is counted twice. |
+| `account_fill` | each trade, from the stream (with its fee) or the REST trade history, at the trade's own time: `order_id`, `price`, `amount`, `quote_amount` and `fee`, and where the exchange gives them `fee_asset`, `tds` and `tds_asset` (the tax WazirX withholds on sales); tags `pair`, `side` and `trade_id`. Writing it again overwrites it, so nothing is counted twice. |
 | `account_update` | one row per REST read: what worked, counts, errors, `mode` (stream or rest), and the stream messages and reconnects since the previous read |
 | `market` | when the order book changes, and at least every 10 s: best bid and ask, mid, spread, depth within 1% of mid, seconds since the book last changed (`source=account_monitor`) |
 
@@ -106,11 +108,16 @@ second: 0.5 to 0.9 million rows a day. If that ever weighs on InfluxDB, order ro
 second.
 
 Exchange support:
-- The account stream needs the connector's `add_account_stream_listener()`, which only CoinDCX has so far.
-- Open orders need the connector's `get_open_orders()`. CoinDCX spot has it (tested). CoinDCX perpetual and NDAX
-  have it too, but haven't been tried with the monitor.
-- Fills need `get_all_account_trades()`: CoinDCX, WazirX, CSX, CoinSwitch, Zebpay and CoinEx have it.
-- Balances and market data work with any connector.
+- The account stream needs the connector's `add_account_stream_listener()`, which CoinDCX and WazirX have.
+- Open orders need the connector's `get_open_orders()`, listing every open order of the account. CoinDCX spot and
+  WazirX have it (tested; WazirX's "wait" and "idle" are written as open, partially_filled and untriggered). CoinDCX
+  perpetual and NDAX have it too, but haven't been tried with the monitor. Any other status of a listed order is
+  written as open (or partially_filled once part of it has filled).
+- Fills need the account's trade history. Best is `get_account_fills(since_ms)`: every fill since then, complete,
+  with its fee asset and TDS (WazirX; it pages back through myTrades, 1000 at a time). Otherwise
+  `get_all_account_trades()`, read a page at a time: CoinDCX, CSX, CoinSwitch, Zebpay and CoinEx have it.
+- Balances need `_update_balances()` to raise when the read fails (CoinDCX and WazirX do), or a failed read is
+  written as if the old balances were new. Market data works with any connector.
 
 ## Things to know
 
@@ -129,9 +136,18 @@ Exchange support:
 - `hummingbot/core/trading_core.py`: starts and stops the sink with the strategy.
 - `hummingbot/connector/exchange/coindcx/coindcx_exchange.py`: `add_account_stream_listener()`, `get_open_orders()`,
   and the REST check every 60 s while the private stream is up (`REST_CHECK_INTERVAL`).
+- `hummingbot/connector/exchange/wazirx/wazirx_exchange.py`: `add_account_stream_listener()`, `get_open_orders()`,
+  `get_account_fills()`, `_update_balances()` that raises, and the REST check every 60 s while the account stream is
+  up. The streams themselves are in `wazirx_api_order_book_data_source.py` (order books and trades) and
+  `wazirx_api_user_stream_data_source.py` (the account).
 - Tests:
   - `test/hummingbot/remote_iface/test_influxdb.py`
   - `test/hummingbot/remote_iface/test_account_monitor.py`
+  - `test/hummingbot/connector/exchange/wazirx/test_wazirx_account_data.py`
+  - `test/hummingbot/connector/exchange/wazirx/test_wazirx_account_stream.py` (the account stream listener, fills read
+    before the order update that showed them, messages that come before an order's id)
+  - `test/hummingbot/connector/exchange/wazirx/test_wazirx_user_stream_data_source.py` and
+    `test_wazirx_api_order_book_data_source.py` (the streams: subscriptions, pings, reconnects, the REST backup)
   - `test/hummingbot/core/test_trading_core.py`
   - `test/hummingbot/connector/exchange/coindcx/test_coindcx_open_orders.py`
   - `test/hummingbot/connector/exchange/coindcx/test_coindcx_stream_parsing.py` (the account stream listener and the

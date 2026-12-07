@@ -2,8 +2,8 @@ import asyncio
 import json
 import logging
 import time
-from decimal import Decimal
-from typing import Any, Dict, List, Optional, Tuple
+from decimal import Decimal, InvalidOperation
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlencode
 
 import aiohttp
@@ -19,13 +19,15 @@ from hummingbot.connector.exchange.wazirx.wazirx_api_key_pool import WazirxApiKe
 from hummingbot.connector.exchange.wazirx.wazirx_api_order_book_data_source import WazirxAPIOrderBookDataSource
 from hummingbot.connector.exchange.wazirx.wazirx_api_user_stream_data_source import WazirxAPIUserStreamDataSource
 from hummingbot.connector.exchange.wazirx.wazirx_auth import WazirxAuth, WazirxTimestampSequence
+from hummingbot.connector.exchange.wazirx.wazirx_utils import exchange_time_seconds, stream_symbol
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.trading_rule import TradingRule
-from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.common import OpenOrder, OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import DeductedFromReturnsTradeFee, TokenAmount, TradeFeeBase
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
+from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
@@ -45,9 +47,19 @@ class WazirxExchange(ExchangePyBase):
 
     WazirX rate-limits each API key separately, so the connector accepts up to five
     comma-separated keys from one account and rotates signed requests across them.
+
+    Order books, trades and the account come from WazirX's websocket streams; REST backs them up. While the account
+    stream is up the account is read over REST every minute, and every 5 s while it is down.
     """
 
     UPDATE_ORDER_STATUS_MIN_INTERVAL = 10.0
+    LONG_POLL_INTERVAL = CONSTANTS.REST_CHECK_INTERVAL
+    # A stream message about an order this connector is still creating is kept this long (_hold_early_stream_message).
+    EARLY_STREAM_MESSAGE_TTL = 30.0
+    # How many times an order's fills are read over REST after the stream tells of new ones, while REST doesn't list
+    # them all yet, and the seconds between the reads (_read_fills).
+    FILL_READ_ATTEMPTS = 3
+    FILL_READ_RETRY_DELAY = 1.0
 
     web_utils = web_utils
 
@@ -73,6 +85,18 @@ class WazirxExchange(ExchangePyBase):
         self._domain = domain
         self._trading_required = trading_required
         self._trading_pairs = trading_pairs
+        self._account_stream_listeners: List[Callable[[str, Dict[str, Any]], None]] = []
+        # Stream messages about orders not known yet, by exchange order id: [(received at, stream, data)].
+        self._early_stream_messages: Dict[str, List[Tuple[float, str, Dict[str, Any]]]] = {}
+        # Per client order id: the running REST read of the order's fills, and whether it should read once more.
+        self._fill_reads: Dict[str, asyncio.Future] = {}
+        self._fill_reads_again: Set[str] = set()
+        # Per client order id: what the stream said the order has filled, as the filled amount of its latest order
+        # update ("z") and the amounts of its trades ("t" -> "q"), each rounded by _stream_amount.
+        self._stream_filled: Dict[str, Decimal] = {}
+        self._stream_trades: Dict[str, Dict[str, Decimal]] = {}
+        # Per client order id: the stream order update applied last, while it waits for the order's fills.
+        self._order_update_turns: Dict[str, asyncio.Future] = {}
         super().__init__(balance_asset_limit, rate_limits_share_pct)
         self._key_pool = WazirxApiKeyPool(
             auths=[self._auth] + [self._create_auth(key, secret) for key, secret in self._api_credentials[1:]],
@@ -184,6 +208,7 @@ class WazirxExchange(ExchangePyBase):
         return "Order does not exist" in str(cancelation_exception)
 
     def _is_user_stream_initialized(self):
+        # Ready without the account stream: until it is up, the account is read over REST every few seconds.
         return True
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
@@ -562,52 +587,308 @@ class WazirxExchange(ExchangePyBase):
     async def _update_trading_fees(self):
         return
 
+    # ------------------------------------------------------------------------------------- account stream
+
     async def _user_stream_event_listener(self):
+        """
+        Processes the account stream's messages (WazirxAPIUserStreamDataSource), for the whole account: those about
+        this connector's orders move their states and fills, and balance changes update the balances. Each message is
+        passed to the account stream listeners first (add_account_stream_listener).
+
+        Fills are read over REST, at once, when the stream tells of new ones (an own trade, or an order update whose
+        filled amount grew): nothing has shown yet that the stream's trade ids ("t") are myTrades' ids, and if they
+        weren't, taking fills from both would count each fill twice.
+        """
         async for event_message in self._iter_user_event_queue():
             try:
-                event_type = event_message.get("event")
-                if event_type == "orderUpdate":
-                    order_data = event_message.get("order", {})
-                    client_order_id = order_data.get("clientOrderId")
-                    tracked_order = self._order_tracker.all_updatable_orders.get(client_order_id)
-                    if tracked_order is not None:
-                        new_state = CONSTANTS.ORDER_STATE.get(
-                            order_data.get("status"),
-                            OrderState.OPEN,
-                        )
-                        order_update = OrderUpdate(
-                            trading_pair=tracked_order.trading_pair,
-                            update_timestamp=event_message.get("timestamp", 0) / 1000,
-                            new_state=new_state,
-                            client_order_id=client_order_id,
-                            exchange_order_id=str(order_data.get("orderId", "")),
-                        )
-                        self._order_tracker.process_order_update(order_update=order_update)
-
-                elif event_type == "balanceUpdate":
-                    balance_data = event_message.get("balance", {})
-                    asset_name = balance_data.get("asset")
-                    if asset_name is not None:
-                        free_balance = Decimal(balance_data.get("free", "0"))
-                        locked_balance = Decimal(balance_data.get("locked", "0"))
-                        total_balance = free_balance + locked_balance
-                        self._account_available_balances[asset_name] = free_balance
-                        self._account_balances[asset_name] = total_balance
-
-                else:
-                    continue
-
+                stream, data = event_message.get("stream"), event_message.get("data")
+                if stream in CONSTANTS.PRIVATE_STREAMS and isinstance(data, dict):
+                    self._process_account_stream_message(stream, data)
             except asyncio.CancelledError:
                 raise
             except Exception:
-                self.logger().error("Unexpected error in user stream listener loop.", exc_info=True)
-                await self._sleep(5.0)
+                self.logger().error(f"Unexpected error processing a WazirX account stream message: {event_message}",
+                                    exc_info=True)
+
+    def add_account_stream_listener(self, listener: Callable[[str, Dict[str, Any]], None]):
+        """
+        Has listener(kind, message) called with every message of the account stream, for the whole account and not
+        only this connector's orders. Messages are in these words (values as WazirX sends them, mostly strings):
+        - "order": id, client_order_id, symbol ("btcinr"), side (BUY or SELL), type, status (open, partially_filled,
+          untriggered, filled or cancelled), price, quantity, filled, avg_price, updated_at (epoch ms);
+        - "trade": trade_id, order_id, client_order_id, symbol, side, price, quantity, quote_amount, fee, fee_asset,
+          maker, timestamp (epoch ms). WazirX's trade history (get_account_fills) has more: the TDS on sells;
+        - "balance": asset, available, locked, one message per asset.
+        After the stream reconnects it is called with ("reconnected", {}): messages sent while it was down are lost,
+        so a listener should read the account over REST then. A listener must return quickly; an error it raises is
+        logged and the stream goes on.
+        """
+        self._account_stream_listeners.append(listener)
+
+    def remove_account_stream_listener(self, listener: Callable[[str, Dict[str, Any]], None]):
+        if listener in self._account_stream_listeners:
+            self._account_stream_listeners.remove(listener)
+
+    def _tell_account_stream_listeners(self, kind: str, message: Dict[str, Any]):
+        for listener in list(self._account_stream_listeners):
+            try:
+                listener(kind, message)
+            except Exception:
+                self.logger().error(f"An account stream listener failed on a {kind} message.", exc_info=True)
+
+    async def _sync_after_user_stream_gap(self, reconnected: bool = True):
+        """
+        Reads over REST what the account stream may have missed before it subscribed: the balances, and the status and
+        fills of the orders this connector tracks. WazirX doesn't resend stream messages, and while the stream is up
+        the regular REST check runs only once a minute (CONSTANTS.REST_CHECK_INTERVAL). After a reconnect the account
+        stream listeners are told first.
+        """
+        if reconnected:
+            self._tell_account_stream_listeners(CONSTANTS.ACCOUNT_STREAM_RECONNECTED, {})
+        try:
+            await self._update_balances()
+            await self._update_order_status()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self.logger().warning(f"Could not read the account over REST after the account stream subscribed: {e}")
+
+    def _process_account_stream_message(self, stream: str, data: Dict[str, Any], tell_listeners: bool = True):
+        if stream == CONSTANTS.ACCOUNT_POSITION_STREAM:
+            self._process_stream_balances(data, tell_listeners)
+            return
+        is_order_update = stream == CONSTANTS.ORDER_UPDATE_STREAM
+        if tell_listeners:
+            if is_order_update:
+                self._tell_account_stream_listeners("order", self._stream_order_message(data))
+            else:
+                self._tell_account_stream_listeners("trade", self._stream_trade_message(data))
+        exchange_order_id = str(data.get("i" if is_order_update else "o") or "")
+        order = (self._order_tracker.all_fillable_orders_by_exchange_order_id.get(exchange_order_id)
+                 if exchange_order_id else None)
+        if order is None:
+            self._hold_early_stream_message(exchange_order_id, stream, data)
+        elif is_order_update:
+            self._process_stream_order_update(order, data)
+        else:
+            trade_id = str(data.get("t") or "")
+            if trade_id:
+                self._stream_trades.setdefault(order.client_order_id, {})[trade_id] = self._stream_amount(data.get("q"))
+            self._read_fills_soon(order)
+
+    def _process_stream_order_update(self, order: InFlightOrder, data: Dict[str, Any]):
+        """
+        Applies an order update to a tracked order. One that shows fills the order doesn't have yet is applied after
+        they are read over REST, and so are the order's updates after it, in the order the stream sent them.
+        """
+        filled = self._stream_amount(data.get("z"))
+        client_order_id = order.client_order_id
+        self._stream_filled[client_order_id] = max(self._stream_filled.get(client_order_id, Decimal(0)), filled)
+        read = self._read_fills_soon(order) if filled > order.executed_amount_base else None
+        new_state = self._order_state(data.get("X"), filled)
+        if new_state is None or client_order_id not in self._order_tracker.all_updatable_orders:
+            return  # a state this connector doesn't know, or an order it is done with (its fills are still read)
+        update = OrderUpdate(
+            trading_pair=order.trading_pair,
+            update_timestamp=exchange_time_seconds(data.get("O") or data.get("E")) or self.current_timestamp,
+            new_state=new_state,
+            client_order_id=client_order_id,
+            exchange_order_id=str(data.get("i")),
+        )
+        previous = self._order_update_turns.get(client_order_id)
+        if previous is not None and previous.done():
+            previous = None
+        if previous is None and read is None:
+            self._order_tracker.process_order_update(update)
+            return
+        turn = safe_ensure_future(self._apply_order_update_after([previous, read], update))
+        self._order_update_turns[client_order_id] = turn
+        turn.add_done_callback(lambda done, key=client_order_id: self._end_order_update_turn(key, done))
+
+    async def _apply_order_update_after(self, waits: List[Optional[asyncio.Future]], update: OrderUpdate):
+        for waited in waits:
+            if waited is not None:
+                await asyncio.wait([waited])
+        self._order_tracker.process_order_update(update)
+
+    def _end_order_update_turn(self, client_order_id: str, turn: asyncio.Future):
+        if self._order_update_turns.get(client_order_id) is turn:
+            del self._order_update_turns[client_order_id]
+
+    def _read_fills_soon(self, order: InFlightOrder) -> asyncio.Future:
+        """
+        Reads the order's fills over REST now (_read_fills), one read per order at a time. Asked while one runs, it
+        returns that read, which then reads again at once if its answer lacks a fill the stream told of. Returns the
+        read's task.
+        """
+        read = self._fill_reads.get(order.client_order_id)
+        if read is not None and not read.done():
+            self._fill_reads_again.add(order.client_order_id)
+            return read
+        read = safe_ensure_future(self._read_fills(order))
+        self._fill_reads[order.client_order_id] = read
+        return read
+
+    async def _read_fills(self, order: InFlightOrder):
+        """
+        Reads the order's fills over REST until they add up to what the stream said it filled: myTrades may not list a
+        fill yet when the stream tells of it.
+        - It stops as soon as the fills add up, also when messages came during the read: the answer may already list
+          their fills, and another read would only wait for the rate limit (2 myTrades reads per 1.5 s).
+        - Short of a fill, it reads again at once when the stream told of a fill during the read. Otherwise it waits
+          FILL_READ_RETRY_DELAY seconds first, FILL_READ_ATTEMPTS - 1 times at most; the regular REST check reads any
+          fill still missing. Reads again for news don't use up those waits: that would leave a lagging trade history
+          (live, myTrades can list a fill a second or more after the stream) only the time of the reads themselves.
+        """
+        client_order_id = order.client_order_id
+        waits = 0
+        try:
+            while True:
+                self._fill_reads_again.discard(client_order_id)
+                for trade_update in await self._trade_updates_from_rest(order):
+                    self._order_tracker.process_trade_update(trade_update)
+                if order.executed_amount_base >= self._stream_filled_amount(client_order_id):
+                    return
+                if client_order_id in self._fill_reads_again:
+                    continue
+                if waits >= self.FILL_READ_ATTEMPTS - 1:
+                    break
+                waits += 1
+                await self._sleep(self.FILL_READ_RETRY_DELAY)
+            self.logger().warning(
+                f"WazirX's trade history doesn't list every fill of order {client_order_id} yet (filled "
+                f"{order.executed_amount_base} of {self._stream_filled_amount(client_order_id)}, says the stream); "
+                f"the next REST check reads the rest.")
+        finally:
+            self._fill_reads.pop(client_order_id, None)
+            self._fill_reads_again.discard(client_order_id)
+            self._forget_stream_fills_of_finished_orders()
+
+    def _stream_filled_amount(self, client_order_id: str) -> Decimal:
+        trades = self._stream_trades.get(client_order_id, {})
+        return max(self._stream_filled.get(client_order_id, Decimal(0)), sum(trades.values(), Decimal(0)))
+
+    def _forget_stream_fills_of_finished_orders(self):
+        fillable = self._order_tracker.all_fillable_orders
+        for remembered in (self._stream_filled, self._stream_trades):
+            for client_order_id in [key for key in remembered if key not in fillable]:
+                del remembered[client_order_id]
+
+    def _hold_early_stream_message(self, exchange_order_id: str, stream: str, data: Dict[str, Any]):
+        """
+        Keeps a message about an order this connector doesn't know while one of its own orders still waits for
+        WazirX's answer to the request that created it: WazirX can send an order's updates, and even its fills, before
+        that answer. _place_order_and_process_update replays them once the order's id is known. Kept
+        EARLY_STREAM_MESSAGE_TTL seconds at most: most are of other orders on the account (other bots, people).
+        """
+        if not exchange_order_id or all(order.exchange_order_id is not None
+                                        for order in self._order_tracker.active_orders.values()):
+            return
+        now = self._time()
+        for key in [key for key, held in self._early_stream_messages.items()
+                    if now - held[0][0] > self.EARLY_STREAM_MESSAGE_TTL]:
+            del self._early_stream_messages[key]
+        self._early_stream_messages.setdefault(exchange_order_id, []).append((now, stream, data))
+
+    async def _place_order_and_process_update(self, order: InFlightOrder, **kwargs) -> str:
+        exchange_order_id = str(await super()._place_order_and_process_update(order, **kwargs))
+        # Known from now on, also to stream messages processed before the order update queued above is.
+        order.update_exchange_order_id(exchange_order_id)
+        for _, stream, data in self._early_stream_messages.pop(exchange_order_id, []):
+            self._process_account_stream_message(stream, data, tell_listeners=False)
+        return exchange_order_id
+
+    def _process_stream_balances(self, data: Dict[str, Any], tell_listeners: bool):
+        rows = data.get("B")
+        for row in rows if isinstance(rows, list) else []:
+            asset = str(row.get("a") or "").upper() if isinstance(row, dict) else ""
+            if not asset:
+                continue
+            if tell_listeners:
+                self._tell_account_stream_listeners(
+                    "balance", {"asset": asset, "available": row.get("b"), "locked": row.get("l")})
+            available = self._decimal(row.get("b"))
+            self._account_available_balances[asset] = available
+            self._account_balances[asset] = available + self._decimal(row.get("l"))
+
+    def _stream_order_message(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """An orderUpdate in the words of add_account_stream_listener."""
+        status = str(data.get("X") or "").lower()
+        return {
+            "id": str(data.get("i") or ""),
+            "client_order_id": str(data.get("c") or ""),
+            "symbol": str(data.get("s") or ""),
+            "side": self._stream_side(data.get("S")),
+            "type": data.get("o"),
+            "status": ("partially_filled" if status == "wait" and self._decimal(data.get("z")) > 0
+                       else CONSTANTS.ORDER_STATUS_NAMES.get(status, status)),
+            "price": data.get("p"),
+            "quantity": data.get("V"),
+            "filled": data.get("z"),
+            "avg_price": data.get("v"),
+            "updated_at": data.get("O") or data.get("E"),
+        }
+
+    def _stream_trade_message(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """An ownTrade in the words of add_account_stream_listener."""
+        return {
+            "trade_id": str(data.get("t") or ""),
+            "order_id": str(data.get("o") or ""),
+            "client_order_id": str(data.get("c") or ""),
+            "symbol": str(data.get("s") or ""),
+            "side": self._stream_side(data.get("S")),
+            "price": data.get("p"),
+            "quantity": data.get("q"),
+            "quote_amount": data.get("w"),
+            "fee": data.get("f"),
+            "fee_asset": str(data.get("U") or "").upper(),
+            "maker": data.get("m"),
+            "timestamp": data.get("E"),
+        }
+
+    @staticmethod
+    def _stream_side(value: Any) -> str:
+        """BUY or SELL: WazirX says buy or sell in order updates, and bid or ask in trades."""
+        side = str(value or "").lower()
+        return "BUY" if side in ("buy", "bid") else "SELL" if side in ("sell", "ask") else side.upper()
+
+    @staticmethod
+    def _order_state(status: Any, filled: Any) -> Optional[OrderState]:
+        """The order state of a WazirX status ("wait" is partly filled once it has fills); None for an unknown one."""
+        state = CONSTANTS.ORDER_STATE.get(str(status or "").lower())
+        if state == OrderState.OPEN and WazirxExchange._decimal(filled) > 0:
+            return OrderState.PARTIALLY_FILLED
+        return state
+
+    @staticmethod
+    def _decimal(value: Any) -> Decimal:
+        try:
+            return Decimal(str(value)) if value not in (None, "") else Decimal(0)
+        except (InvalidOperation, ValueError):
+            return Decimal(0)
+
+    @staticmethod
+    def _stream_amount(value: Any) -> Decimal:
+        """
+        An amount from the account stream, rounded to 15 significant digits. WazirX writes some amounts as binary
+        floats, like "0.5900000000000001" for a fill REST lists as 0.59 (live, 7 Dec 2026); taken as they are, REST's
+        exact fills never add up to them. No real amount has more digits than a float holds.
+        """
+        amount = WazirxExchange._decimal(value)
+        if not amount.is_finite() or not amount:
+            return amount
+        return Decimal(format(amount.quantize(Decimal(1).scaleb(amount.adjusted() - 14)).normalize(), "f"))
+
+    # ------------------------------------------------------------------------------------- REST
 
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
-        trade_updates: List[TradeUpdate] = []
-
         if order.current_state in [OrderState.FAILED, OrderState.CANCELED]:
-            return trade_updates
+            return []
+        return await self._trade_updates_from_rest(order)
+
+    async def _trade_updates_from_rest(self, order: InFlightOrder) -> List[TradeUpdate]:
+        """The order's fills from myTrades. Errors are logged, and give no fills."""
+        trade_updates: List[TradeUpdate] = []
 
         if order.exchange_order_id is not None:
             symbol = order.trading_pair.replace("-", "").lower()
@@ -699,6 +980,116 @@ class WazirxExchange(ExchangePyBase):
 
         return trades
 
+    async def get_open_orders(self) -> List[OpenOrder]:
+        """
+        Every open order on the account in this connector's trading pairs, whoever placed it: this connector, another
+        bot on the same account, or a person. One openOrders call without a symbol lists the whole account. The status
+        is "open", "partially_filled", or "untriggered" for a stop-limit order whose trigger price hasn't been reached
+        (WazirX says "wait" and "idle"). Errors are raised to the caller.
+        """
+        response = await self._wazirx_request(
+            method="GET",
+            path=CONSTANTS.OPEN_ORDERS_PATH_URL,
+            is_auth_required=True,
+        )
+        if not isinstance(response, list):
+            raise IOError(f"Unexpected WazirX open orders response: {str(response)[:200]}")
+        pairs = {trading_pair.replace("-", "").lower(): trading_pair for trading_pair in self._trading_pairs or []}
+        open_orders: List[OpenOrder] = []
+        for order in response:
+            trading_pair = pairs.get(str(order.get("symbol", "")).lower())
+            if trading_pair is None:
+                continue
+            executed = Decimal(str(order.get("executedQty") or 0))
+            status = str(order.get("status", "")).lower()
+            open_orders.append(OpenOrder(
+                client_order_id=str(order.get("clientOrderId") or ""),
+                trading_pair=trading_pair,
+                price=Decimal(str(order.get("price") or 0)),
+                amount=Decimal(str(order.get("origQty") or 0)),
+                executed_amount=executed,
+                status=("partially_filled" if status == "wait" and executed > 0
+                        else CONSTANTS.OPEN_ORDER_STATUS.get(status, status)),
+                order_type=OrderType.MARKET if order.get("type") == "market" else OrderType.LIMIT,
+                is_buy=str(order.get("side", "")).lower() == "buy",
+                time=int(order.get("createdTime") or 0),
+                exchange_order_id=str(order.get("id") or ""),
+            ))
+        return open_orders
+
+    async def get_account_fills(self, since_ms: int) -> List[Dict[str, Any]]:
+        """
+        Every fill of the account in this connector's trading pairs at or after `since_ms` (epoch ms), oldest first,
+        for the account monitor. Nothing is left out: myTrades sends the newest trades first, at most a page at a time,
+        so each pair is read back in time until a page comes back short. Each fill has trade_id, order_id,
+        trading_pair, side ("BUY" or "SELL"), price, amount, quote_amount, fee, fee_asset, tds and tds_asset (the 1% tax
+        WazirX withholds on sells) and timestamp (epoch ms); amounts are Decimals. Errors are raised to the caller.
+        """
+        fills = [self._account_fill(trading_pair, trade)
+                 for trading_pair in self._trading_pairs or []
+                 for trade in await self._account_trades_since(trading_pair, int(since_ms))]
+        fills.sort(key=lambda fill: (fill["timestamp"], len(fill["trade_id"]), fill["trade_id"]))
+        return fills
+
+    async def _account_trades_since(self, trading_pair: str, since_ms: int) -> List[Dict[str, Any]]:
+        """One pair's myTrades rows at or after since_ms, read a page at a time from the newest back."""
+        symbol = trading_pair.replace("-", "").lower()
+        limit = CONSTANTS.MY_TRADES_PAGE_LIMIT
+        trades: Dict[str, Dict[str, Any]] = {}
+        end_ms: Optional[int] = None
+        stepped_past = False
+        while True:
+            params: Dict[str, Any] = {"symbol": symbol, "startTime": since_ms, "limit": limit}
+            if end_ms is not None:
+                params["endTime"] = end_ms
+            page = await self._wazirx_request(
+                method="GET",
+                path=CONSTANTS.MY_TRADES_PATH_URL,
+                params=params,
+                is_auth_required=True,
+            )
+            if not isinstance(page, list):
+                raise IOError(f"Unexpected WazirX trade history response for {symbol}: {str(page)[:200]}")
+            rows = [row for row in page if int(row.get("time") or 0) >= since_ms]
+            new_rows = [row for row in rows if str(row.get("id")) not in trades]
+            trades.update((str(row.get("id")), row) for row in new_rows)
+            if len(page) < limit or not rows:
+                return list(trades.values())
+            oldest = min(int(row.get("time") or 0) for row in rows)
+            if new_rows:
+                # endTime is inclusive: the oldest second comes again, and the trades read already are skipped.
+                end_ms, stepped_past = oldest, False
+            elif not stepped_past:
+                # A whole page of trades read already: more trades share this second than a page holds.
+                self.logger().warning(f"WazirX: more than {limit} trades of {symbol} at {oldest} ms; some of that "
+                                      "second's trades may be missing from the account's fills.")
+                end_ms, stepped_past = oldest - 1, True
+            else:
+                raise IOError(f"WazirX trade history for {symbol} doesn't go back past {oldest} ms (endTime ignored?)")
+            if end_ms < since_ms:
+                return list(trades.values())
+
+    @staticmethod
+    def _account_fill(trading_pair: str, trade: Dict[str, Any]) -> Dict[str, Any]:
+        """A myTrades row in the account monitor's words."""
+        price = Decimal(str(trade.get("price") or 0))
+        amount = Decimal(str(trade.get("qty") or 0))
+        quote_amount = trade.get("quoteQty")
+        return {
+            "trade_id": str(trade.get("id")),
+            "order_id": str(trade.get("orderId") or ""),
+            "trading_pair": trading_pair,
+            "side": str(trade.get("side") or "").upper(),
+            "price": price,
+            "amount": amount,
+            "quote_amount": Decimal(str(quote_amount)) if quote_amount not in (None, "") else price * amount,
+            "fee": Decimal(str(trade.get("fee") or 0)),
+            "fee_asset": str(trade.get("feeCurrency") or "").upper(),
+            "tds": Decimal(str(trade.get("tdsAmount") or 0)),
+            "tds_asset": str(trade.get("tdsCurrency") or "").upper(),
+            "timestamp": int(trade.get("time") or 0),
+        }
+
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
         if tracked_order.current_state in [OrderState.FAILED, OrderState.CANCELED]:
             return OrderUpdate(
@@ -722,7 +1113,7 @@ class WazirxExchange(ExchangePyBase):
             is_auth_required=True
         )
 
-        new_state = CONSTANTS.ORDER_STATE.get(resp.get("status"), OrderState.OPEN)
+        new_state = self._order_state(resp.get("status"), resp.get("executedQty")) or OrderState.OPEN
         order_update = OrderUpdate(
             client_order_id=tracked_order.client_order_id,
             exchange_order_id=str(resp.get("id", resp.get("orderId", ""))),
@@ -733,26 +1124,34 @@ class WazirxExchange(ExchangePyBase):
         return order_update
 
     async def _update_balances(self):
-        try:
-            resp = await self._wazirx_request(
-                method="GET",
-                path=CONSTANTS.USER_BALANCES_PATH_URL,
-                is_auth_required=True
-            )
-
-            if isinstance(resp, list):
-                balances = resp
-            else:
-                balances = resp.get("balances", [])
-
-            for balance_entry in balances:
-                asset_name = balance_entry.get("asset", "").upper()
-                free_balance = Decimal(balance_entry.get("free", "0"))
-                total_balance = Decimal(balance_entry.get("free", "0")) + Decimal(balance_entry.get("locked", "0"))
-                self._account_available_balances[asset_name] = free_balance
-                self._account_balances[asset_name] = total_balance
-        except Exception as e:
-            self.logger().warning(f"Error updating balances (will retry): {e}")
+        """
+        Reads every balance from WazirX's funds endpoint, which lists each asset, held or not. A failed read raises
+        (the caller logs it and tries again later), so stale balances are never passed off as fresh; an asset the
+        answer no longer lists is dropped.
+        """
+        response = await self._wazirx_request(
+            method="GET",
+            path=CONSTANTS.USER_BALANCES_PATH_URL,
+            is_auth_required=True
+        )
+        rows = response if isinstance(response, list) else (
+            response.get("balances") if isinstance(response, dict) else None)
+        if not isinstance(rows, list):
+            raise IOError(f"Unexpected WazirX balances response: {str(response)[:200]}")
+        available: Dict[str, Decimal] = {}
+        total: Dict[str, Decimal] = {}
+        for row in rows:
+            asset = str(row.get("asset") or "").upper()
+            if not asset:
+                continue
+            free = Decimal(str(row.get("free") or 0))
+            available[asset] = free
+            total[asset] = free + Decimal(str(row.get("locked") or 0))
+        # Replaced in one go: a row that can't be read leaves the last good balances as they were.
+        self._account_available_balances.clear()
+        self._account_available_balances.update(available)
+        self._account_balances.clear()
+        self._account_balances.update(total)
 
     def _initialize_trading_pair_symbols_from_exchange_info(self, exchange_info: Dict[str, Any]):
         mapping = bidict()
@@ -771,23 +1170,19 @@ class WazirxExchange(ExchangePyBase):
         self._set_trading_pair_symbol_map(mapping)
 
     async def get_last_traded_prices(self, trading_pairs: List[str], domain: Optional[str] = None) -> Dict[str, float]:
-        result = {}
-
+        """
+        Each pair's last trade price, from one read of every market's ticker. Raises when the read fails or misses a
+        pair, so that a failure is never taken for a price of 0 (OrderBookTracker tries again later).
+        """
+        tickers = await self._api_get(path_url=CONSTANTS.TICKERS_PATH_URL)
+        if not isinstance(tickers, list):
+            raise IOError(f"Unexpected WazirX tickers response: {str(tickers)[:200]}")
+        last_prices = {str(ticker.get("symbol") or "").lower(): ticker.get("lastPrice")
+                       for ticker in tickers if isinstance(ticker, dict)}
+        prices: Dict[str, float] = {}
         for trading_pair in trading_pairs:
-            try:
-                symbol = trading_pair.replace("-", "").lower()
-                url = f"{CONSTANTS.REST_URL}{CONSTANTS.TICKER_24HR_PATH_URL}"
-                params = {"symbol": symbol}
-
-                ra = await self._web_assistants_factory.get_rest_assistant()
-                resp = await ra.execute_request(url=url, method=RESTMethod.GET, params=params, throttler_limit_id=CONSTANTS.TICKERS_PATH_URL)
-
-                if isinstance(resp, dict):
-                    last_price = float(resp.get("lastPrice", "0"))
-                    result[trading_pair] = last_price
-
-            except Exception as e:
-                self.logger().error(f"Error fetching last traded price for {trading_pair}: {e}")
-                result[trading_pair] = 0.0
-
-        return result
+            last_price = last_prices.get(stream_symbol(trading_pair))
+            if last_price in (None, ""):
+                raise KeyError(f"WazirX's tickers have no last price for {trading_pair}")
+            prices[trading_pair] = float(last_price)
+        return prices

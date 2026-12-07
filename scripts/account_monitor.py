@@ -3,9 +3,9 @@ Account monitor: a bot that never places or cancels an order. It watches one exc
 balances, orders, fills and market data to InfluxDB, for the dashboard's Account Monitoring page. It sees the whole
 account, whatever acts on it: other bots on the same account, or people.
 
-Where the connector passes on the account's private stream (CoinDCX), every order, trade and balance change is written
-as it arrives, and REST is read as a check every rest_check_interval seconds, at the start, and after the stream
-reconnects. Other exchanges are read over REST every update_interval seconds.
+Where the connector passes on the account's private stream (CoinDCX, WazirX), every order, trade and balance change is
+written as it arrives, and REST is read as a check every rest_check_interval seconds, at the start, and after the
+stream reconnects. Other exchanges are read over REST every update_interval seconds.
 
 Run it like any bot, with:
 - the account's API keys (`connect <exchange>`; an IP-bound CoinDCX key also needs its proxy URL there);
@@ -30,6 +30,9 @@ from hummingbot.strategy.script_strategy_base import ScriptStrategyBase
 
 # The api-server only accepts names like this (they go into SQL).
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+# A REST read the stream asks for (after it reconnects, or after a trade on WazirX, whose fills are read over REST)
+# starts at least this many seconds after the last read began: on a busy account a trade can come every second.
+STREAM_READ_MIN_GAP_S = 5.0
 
 
 class AccountMonitorConfig(BaseClientModel):
@@ -39,8 +42,8 @@ class AccountMonitorConfig(BaseClientModel):
     trading_pairs: str = Field("ETH-INR", description="Comma-separated: markets for orders and market data")
     update_interval: float = Field(5.0, ge=1.0, description="Seconds between REST reads of balances, open orders and "
                                                             "fills, for an exchange without an account stream")
-    rest_check_interval: float = Field(60.0, ge=10.0, description="With an account stream (CoinDCX): seconds between "
-                                                                  "REST reads that check what the stream said")
+    rest_check_interval: float = Field(60.0, ge=10.0, description="With an account stream (CoinDCX, WazirX): seconds "
+                                                                  "between REST reads that check what the stream said")
     market_data_interval: float = Field(1.0, ge=1.0, description="Seconds between order book checks; a row is written "
                                                                  "when the book changed")
     fills_lookback_hours: float = Field(24.0, ge=0.0, description="How far back to read fills when it starts")
@@ -88,6 +91,7 @@ class AccountMonitorScript(ScriptStrategyBase):
                                 "Set them (the api-server's `make monitoring` prints the token) and start again.")
         self._started = False
         self._next_update = 0.0
+        self._last_update_at = 0.0
         self._next_sample = 0.0
         self._update_task = None
 
@@ -104,10 +108,12 @@ class AccountMonitorScript(ScriptStrategyBase):
         if now >= self._next_sample:
             self._next_sample = now + self.config.market_data_interval
             self._monitor.sample_market()
-        due = now >= self._next_update or self._monitor.update_due
+        due = now >= self._next_update or (self._monitor.update_due
+                                           and now >= self._last_update_at + STREAM_READ_MIN_GAP_S)
         if due and (self._update_task is None or self._update_task.done()):
             interval = self.config.rest_check_interval if self._monitor.uses_stream else self.config.update_interval
             self._next_update = now + interval
+            self._last_update_at = now
             self._update_task = safe_ensure_future(self._monitor.update())
 
     async def on_stop(self):

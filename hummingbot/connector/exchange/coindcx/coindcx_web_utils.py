@@ -9,6 +9,26 @@ from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.web_assistant.auth import AuthBase
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
+# The proxy URL of the CoinDCX connector in this process, for the CoinDCX candles feed: CandlesFactory builds a candles
+# feed from a trading pair and an interval only, so the feed can't be handed the connector's settings.
+_connector_proxy_url: Optional[str] = None
+
+
+def set_connector_proxy_url(proxy_url: Optional[str]):
+    """
+    Records the proxy URL a CoinDCX connector was created with, for the candles feed (see connector_proxy_url).
+    An empty one is ignored: hummingbot also creates CoinDCX connectors without a proxy (to list the trading pairs, and
+    for the rate oracle), and those mustn't take the candles feed off the proxy.
+    """
+    global _connector_proxy_url
+    if proxy_url:
+        _connector_proxy_url = proxy_url
+
+
+def connector_proxy_url() -> Optional[str]:
+    """The proxy URL of the CoinDCX connector in this process, if it was created with one."""
+    return _connector_proxy_url
+
 
 def public_rest_url(path_url: str, domain: str = CONSTANTS.DEFAULT_DOMAIN) -> str:
     """

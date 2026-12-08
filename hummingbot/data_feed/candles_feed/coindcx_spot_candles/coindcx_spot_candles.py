@@ -2,18 +2,63 @@ import asyncio
 import json
 import logging
 import time
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import socketio
 
-from hummingbot.connector.exchange.coindcx import coindcx_constants as EXCHANGE_CONSTANTS
+from hummingbot.connector.exchange.coindcx import (
+    coindcx_constants as EXCHANGE_CONSTANTS,
+    coindcx_web_utils as exchange_web_utils,
+)
 from hummingbot.connector.exchange.coindcx.coindcx_utils import hb_pair_to_coindcx_pair
+from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod
+from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.data_feed.candles_feed.candles_base import CandlesBase
 from hummingbot.data_feed.candles_feed.coindcx_spot_candles import constants as CONSTANTS
 from hummingbot.logger import HummingbotLogger
+
+# The proxied connections of the CoinDCX candles feeds, one per event loop and proxy URL, shared by all the feeds.
+_PROXIED_CONNECTIONS: Dict[Tuple[asyncio.AbstractEventLoop, str], Any] = {}
+
+
+class _ConnectorProxyConnections:
+    """
+    The REST connections of the CoinDCX candles feeds: through the proxy of the CoinDCX connector in this process
+    (coindcx_web_utils.connector_proxy_url) when it has one, otherwise hummingbot's shared direct connections.
+
+    The proxy is looked up for every connection, so a feed created before the connector still uses it. Like the
+    shared direct connections, the proxied ones are shared by all the feeds on the event loop (as Ajaib's candles
+    feed does) and stay open, so close() closes nothing.
+    """
+
+    @staticmethod
+    def _factory():
+        proxy_url = exchange_web_utils.connector_proxy_url()
+        if not proxy_url:
+            return exchange_web_utils._build_connections_factory(None)
+        loop = asyncio.get_running_loop()
+        for key in [key for key in _PROXIED_CONNECTIONS if key[0].is_closed()]:
+            del _PROXIED_CONNECTIONS[key]
+        key = (loop, proxy_url)
+        if key not in _PROXIED_CONNECTIONS:
+            _PROXIED_CONNECTIONS[key] = exchange_web_utils._build_connections_factory(proxy_url)
+        return _PROXIED_CONNECTIONS[key]
+
+    async def get_rest_connection(self):
+        return await self._factory().get_rest_connection()
+
+    async def get_ws_connection(self):
+        return await self._factory().get_ws_connection()
+
+    async def close(self):
+        pass
+
+
+# For the log lines. Never log the proxy URL: it may hold the proxy's password.
+_THROUGH_PROXY = " through the CoinDCX connector's proxy"
 
 
 class CoinDCXSpotCandles(CandlesBase):
@@ -22,6 +67,10 @@ class CoinDCXSpotCandles(CandlesBase):
     the current candle then follows its Socket.IO "candlestick" stream, and REST is only read every
     CONSTANTS.SOCKET_REST_CHECK_INTERVAL seconds as a check. Other intervals, and any time the stream is down, are
     polled from REST every CONSTANTS.POLL_INTERVAL seconds.
+
+    REST and the stream go through the proxy of the CoinDCX connector in the same process, if it was created with one
+    (coindcx_proxy_url), and connect directly otherwise. CandlesFactory builds feeds from a trading pair and an
+    interval only, so the proxy comes from coindcx_web_utils.connector_proxy_url.
     """
     _logger: Optional[HummingbotLogger] = None
 
@@ -33,6 +82,10 @@ class CoinDCXSpotCandles(CandlesBase):
 
     def __init__(self, trading_pair: str, interval: str = "1m", max_records: int = 150):
         super().__init__(trading_pair, interval, max_records)
+        self._api_factory = WebAssistantsFactory(
+            throttler=AsyncThrottler(rate_limits=self.rate_limits),
+            connections_factory=_ConnectorProxyConnections(),
+        )
         self._polling_task: Optional[asyncio.Task] = None
         self._historical_fill_task: Optional[asyncio.Task] = None
         self._is_running = False
@@ -373,13 +426,17 @@ class CoinDCXSpotCandles(CandlesBase):
         CONSTANTS.SOCKET_RETRY_DELAY seconds when the connection fails or ends. REST polling covers the gaps.
         """
         while self._is_running and not self._shutdown_event.is_set():
-            client = socketio.AsyncClient(logger=False, reconnection=False)
+            # Through the CoinDCX connector's proxy, if it has one: a new session for every connection (see
+            # coindcx_web_utils.build_proxy_session), closed once the client has disconnected.
+            http_session = exchange_web_utils.build_proxy_session(exchange_web_utils.connector_proxy_url())
+            client = socketio.AsyncClient(logger=False, reconnection=False, http_session=http_session)
             client.on(CONSTANTS.CANDLESTICK_EVENT, self._on_socket_candle)
             ping_task = None
             try:
                 await client.connect(EXCHANGE_CONSTANTS.WSS_URL, transports=["websocket"])
                 await client.emit("join", {"channelName": self.socket_channel})
-                self.logger().info(f"CoinDCX candles stream joined {self.socket_channel}.")
+                self.logger().info(f"CoinDCX candles stream joined {self.socket_channel}"
+                                   f"{_THROUGH_PROXY if http_session is not None else ''}.")
                 ping_task = asyncio.create_task(self._socket_ping(client))
                 await client.wait()
             except asyncio.CancelledError:
@@ -395,6 +452,12 @@ class CoinDCXSpotCandles(CandlesBase):
                     await client.disconnect()
                 except Exception:
                     self.logger().debug("CoinDCX candles stream disconnect failed.", exc_info=True)
+                finally:
+                    if http_session is not None:
+                        # engine.io never closes a session it was given. Closed even when disconnect() raises
+                        # CancelledError, as it does when the feed stops: the stop cancels engine.io's read loop,
+                        # which disconnect() waits for.
+                        await http_session.close()
             try:
                 await asyncio.wait_for(self._shutdown_event.wait(), timeout=CONSTANTS.SOCKET_RETRY_DELAY)
             except asyncio.TimeoutError:
@@ -481,6 +544,7 @@ class CoinDCXSpotCandles(CandlesBase):
         try:
             self.logger().info(
                 f"Starting CoinDCX candles polling for {self._trading_pair} [{self.interval}]"
+                f"{_THROUGH_PROXY if exchange_web_utils.connector_proxy_url() else ''}"
             )
             await self._initialize_candles()
             self._last_rest_poll = self._time()

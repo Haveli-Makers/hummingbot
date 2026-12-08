@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiohttp
 from aiohttp_socks import ProxyConnector
 
+from hummingbot.connector.exchange.coindcx import coindcx_web_utils as web_utils
 from hummingbot.connector.exchange.coindcx.coindcx_api_order_book_data_source import CoinDCXAPIOrderBookDataSource
 from hummingbot.connector.exchange.coindcx.coindcx_api_user_stream_data_source import CoinDCXAPIUserStreamDataSource
 from hummingbot.connector.exchange.coindcx.coindcx_exchange import CoindcxExchange
@@ -64,6 +65,13 @@ async def no_wait(delay: float):
 
 class CoindcxExchangeProxyTests(IsolatedAsyncioWrapperTestCase):
 
+    def setUp(self):
+        super().setUp()
+        # The connectors made here record their proxy for the CoinDCX candles feed; leave none behind for other tests.
+        patcher = patch.object(web_utils, "_connector_proxy_url", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     @staticmethod
     def exchange(proxy_url: str = "") -> CoindcxExchange:
         return CoindcxExchange(
@@ -93,6 +101,16 @@ class CoindcxExchangeProxyTests(IsolatedAsyncioWrapperTestCase):
         exchange = CoindcxExchange(coindcx_api_key="", coindcx_api_secret="", trading_pairs=[], trading_required=False)
 
         self.assertIsInstance(exchange._web_assistants_factory._connections_factory, ConnectionsFactory)
+
+    def test_the_proxy_is_recorded_for_the_candles_feed_and_never_cleared(self):
+        self.exchange()
+        self.assertIsNone(web_utils.connector_proxy_url())
+
+        self.exchange(PROXY_URL)
+        self.exchange()  # the connector made to list the trading pairs has no proxy
+        CoindcxExchange(coindcx_api_key="", coindcx_api_secret="", trading_pairs=[], trading_required=False)  # oracle
+
+        self.assertEqual(PROXY_URL, web_utils.connector_proxy_url())
 
     async def test_stop_network_closes_the_proxy_session(self):
         exchange = self.exchange(PROXY_URL)

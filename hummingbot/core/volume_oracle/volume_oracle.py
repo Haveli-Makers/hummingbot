@@ -2,6 +2,7 @@ import logging
 from decimal import Decimal
 from typing import Dict, List, Optional
 
+from hummingbot.core.volume_oracle.sources.ajaib_volume_source import AjaibVolumeSource
 from hummingbot.core.volume_oracle.sources.ascend_ex_volume_source import AscendExVolumeSource
 from hummingbot.core.volume_oracle.sources.binance_us_volume_source import BinanceUSVolumeSource
 from hummingbot.core.volume_oracle.sources.binance_volume_source import BinanceVolumeSource
@@ -9,6 +10,7 @@ from hummingbot.core.volume_oracle.sources.bybit_volume_source import BybitVolum
 from hummingbot.core.volume_oracle.sources.coinbase_advanced_trade_volume_source import (
     CoinbaseAdvancedTradeVolumeSource,
 )
+from hummingbot.core.volume_oracle.sources.coindcx_perpetual_volume_source import CoinDCXPerpetualVolumeSource
 from hummingbot.core.volume_oracle.sources.coindcx_volume_source import CoindcxVolumeSource
 from hummingbot.core.volume_oracle.sources.coinex_volume_source import CoinexVolumeSource
 from hummingbot.core.volume_oracle.sources.coinswitch_volume_source import CoinswitchVolumeSource
@@ -27,12 +29,14 @@ from hummingbot.core.volume_oracle.sources.zebpay_volume_source import ZebpayVol
 from hummingbot.logger import HummingbotLogger
 
 VOLUME_ORACLE_SOURCES = {
+    "ajaib": AjaibVolumeSource,
     "ascend_ex": AscendExVolumeSource,
     "binance": BinanceVolumeSource,
     "binance_us": BinanceUSVolumeSource,
     "bybit": BybitVolumeSource,
     "coinbase_advanced_trade": CoinbaseAdvancedTradeVolumeSource,
     "coindcx": CoindcxVolumeSource,
+    "coindcx_perpetual": CoinDCXPerpetualVolumeSource,
     "coinex": CoinexVolumeSource,
     "coinswitch": CoinswitchVolumeSource,
     "csx": CsxVolumeSource,

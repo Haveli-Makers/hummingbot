@@ -101,6 +101,9 @@ class CreatedByTheOrchestratorTests(IsolatedAsyncioWrapperTestCase):
             self.strategy.order("sell-2").cancel()
             self.strategy.advance(1)
             await asyncio.sleep(0.05)                   # 0.7 kept on purpose
+            # The cancelled sell is watched before anything closes, in case it fills late.
+            self.strategy.advance(float(executor.config.cancelled_order_watch_seconds) + 1)
+            await asyncio.sleep(0.05)
             self.assertEqual(CloseType.POSITION_HOLD, executor.close_type)
             reports = self.orchestrator.get_all_reports()
         finally:

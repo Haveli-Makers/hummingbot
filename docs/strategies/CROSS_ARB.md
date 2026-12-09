@@ -45,9 +45,12 @@ Each check that fails is counted and named, so `status` shows why the bot is not
 | A trade size exists that both exchanges accept and both balances cover | `not enough <INR or coin> on <exchange>`, `total budget in use`, `nothing on offer`, `rounds to zero`, `below min order value (100)`, `below a venue minimum` |
 | No trade already running for the pair | `executor already running` |
 | The cooldown since the last trade on the pair has passed | `cooldown` |
+| Another pair has not already committed the balance in this same tick | `<pair>: balance already committed to another pair this tick` |
 
-A book counts as stale when the exchange stops sending snapshots, not when prices stay the same:
-quiet books are normal on these exchanges.
+A book counts as stale when the exchange stops sending anything, not when prices stay the same:
+quiet books are normal on these exchanges. Exchanges that poll (CSX, WazirX) bump the snapshot id
+on every poll; exchanges that stream the book send diffs between occasional snapshots, and either
+one counts as the exchange still talking.
 
 ### Sizing
 
@@ -55,9 +58,15 @@ quiet books are normal on these exchanges.
 amount = min(order_amount_quote / ask,
              (total_amount_quote − money already in running trades) / ask,
              size at the best ask, size at the best bid,
-             quote balance on the buying exchange / ask,
+             quote balance on the buying exchange / (ask + slippage) × (1 + buy fee),
              coin balance on the selling exchange)
 ```
+
+The buy is divided by what it will really cost, not the quoted ask: the order goes out
+`slippage_ticks` past the ask, and an exchange that charges its fee on top wants that as well.
+Sizing on the bare ask asks for an order the balance cannot quite cover, and a refused buy with the
+sell already placed is a one-sided trade. When several pairs are configured, what each trade commits
+is also held back from the pairs after it in the same tick, so two of them cannot spend one balance.
 
 The amount is rounded to the buying exchange's step, then the selling exchange's, and is used only if
 it survives both unchanged, so the two orders are for exactly the same amount. It must also clear
@@ -137,17 +146,23 @@ then the other sized to what the first actually filled.
 | `waiting` | Watch both orders fill | both are finished, or `fill_timeout` |
 | `cleanup` | Cancel what did not fill, then wait `cancel_settle_delay` before believing the cancel | all orders final, or `cleanup_timeout` |
 | `reconcile` | Compare bought and sold; fix any difference | matched, kept on purpose, or `flatten_timeout` |
+| `watching` | Settled, but a cancelled order could still fill | `cancelled_order_watch_seconds` after the last cancel |
 
 Every phase has a deadline, so a trade can never hang.
+
+A trade that cancelled nothing — both orders simply filled — never enters `watching` and closes at
+once. One that did cancel holds its budget and its pair for the watch window, so the pair trades
+less often: lower `cancelled_order_watch_seconds`, or set it to `0`, to trade faster and accept
+that a very late fill would be left unmatched on the exchange.
 
 How a trade ends:
 
 | Close type | Meaning |
 |---|---|
-| `COMPLETED` | Both sides matched (or the leftover is too small to trade and is reported) |
+| `COMPLETED` | Both sides matched |
 | `EXPIRED` | Nothing filled in time |
 | `FAILED` | A mismatch could not be fixed, or an order would not cancel in time |
-| `POSITION_HOLD` | The leftover was kept on purpose (`mismatch_policy: hold`) |
+| `POSITION_HOLD` | A leftover was kept: on purpose (`mismatch_policy: hold`), because it is below the exchanges' minimum order size and no order can be sent for it, or because a leg was still open at the deadline. The controller pauses the pair in every case |
 | `EARLY_STOP` | The bot was stopped during the trade |
 | `INSUFFICIENT_BALANCE` | Not enough money at the start |
 
@@ -155,15 +170,20 @@ How a trade ends:
 
 - Amounts filled are read only from the exchange's order state.
 - A cancel confirmation is not trusted: an exchange can confirm a cancel and still fill the order
-  afterwards. Cancelled orders stay watched for `cancelled_order_watch_seconds`; a late fill is
-  counted and the two sides are compared again.
+  afterwards. Cancelled orders stay watched for `cancelled_order_watch_seconds` — the trade stays
+  open in `watching` that whole time — and only what fills *after* the cancel went out counts as a
+  late fill. When one arrives, the two sides are compared again and any difference is traded away.
+- No unwind is sent while one of the two legs is still open: that amount can still change, and a
+  correction sized against it can overshoot into a mismatch the other way.
 - A refused order is noticed from its own state, not only from the failure event.
 
 ### A mismatch between the two sides
 
 `mismatch = bought − sold`. A leftover worth no more than `dust_threshold_quote` (default: the
-exchanges' own minimums) is reported, not traded, because no exchange would accept the order.
-Otherwise `mismatch_policy` decides:
+exchanges' own minimums) is reported, not traded, because no exchange would accept the order. A
+leftover above that but still under an exchange's minimum order size cannot be traded either: it
+ends `POSITION_HOLD` and pauses the pair, rather than being called a success and quietly left
+behind for the next trade to add to. Otherwise `mismatch_policy` decides:
 
 | Policy | What happens |
 |---|---|

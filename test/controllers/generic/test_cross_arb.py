@@ -27,9 +27,11 @@ PAIR = "USDT-INR"
 class FakeBook:
     """Only what the controller reads: the top of each side, and whether the venue is still talking."""
 
-    def __init__(self, bid, bid_qty, ask, ask_qty, uid=1):
+    def __init__(self, bid, bid_qty, ask, ask_qty, uid=1, diff_uid=0):
         self.bid, self.bid_qty, self.ask, self.ask_qty = D(bid), D(bid_qty), D(ask), D(ask_qty)
         self.snapshot_uid = uid
+        # Venues that stream the book send diffs; only a full snapshot bumps snapshot_uid.
+        self.last_diff_uid = diff_uid
 
     def bid_entries(self):
         yield OrderBookRow(float(self.bid), float(self.bid_qty), self.snapshot_uid)
@@ -160,6 +162,25 @@ class CrossArbControllerTests(IsolatedAsyncioWrapperTestCase):
         found = await self.opportunities(controller)
         self.assertIsNone(found[("csx", "wazirx")].blocked_by)
 
+    async def test_a_book_that_only_streams_diffs_is_not_called_stale(self):
+        """
+        Review finding: a streaming venue can go an hour between full snapshots. Judging freshness
+        by snapshot_uid alone would block every opportunity on it as 'no fresh book' — and our own
+        CoinDCX spot connector streams diffs, so this is a venue we could point it at tomorrow.
+        """
+        controller = self.controller()
+        await controller.update_processed_data()
+        for _ in range(3):
+            self.now += 6                                 # past max_book_age each time
+            for book in self.books.values():
+                book.last_diff_uid += 1                   # diffs keep arriving, no new snapshot
+            found = await self.opportunities(controller)
+            self.assertIsNone(found[("csx", "wazirx")].blocked_by)
+
+        self.now += 11                                    # now nothing arrives at all
+        found = await self.opportunities(controller)
+        self.assertEqual(found[("csx", "wazirx")].blocked_by, "no fresh book: csx, wazirx")
+
     # ── sizing ───────────────────────────────────────────────────────────────
 
     async def test_size_is_capped_by_the_thinner_side(self):
@@ -218,6 +239,46 @@ class CrossArbControllerTests(IsolatedAsyncioWrapperTestCase):
         controller = self.controller()
         found = await self.opportunities(controller)
         self.assertEqual(found[("csx", "wazirx")].blocked_by, "not enough INR on csx")
+
+    async def test_a_balance_bound_size_leaves_room_for_the_fee_and_slippage(self):
+        """
+        Review finding: sized on the bare ask, the buy needs slightly more INR than the account
+        has — the venue refuses it, and with the sell already out that is a one-sided trade.
+        """
+        self.balances[("csx", "INR")] = D("9900")         # exactly 100 USDT at the quoted 99.00
+        self.rules["csx"] = TradingRule(PAIR, min_order_size=D("0.01"), min_notional_size=D("60"),
+                                        min_price_increment=D("0.01"))
+        controller = self.controller(slippage_ticks=2)    # the order goes out at 99.02, not 99.00
+        found = await self.opportunities(controller)
+        opportunity = found[("csx", "wazirx")]
+        # 9900 / (99.02 * (1 + 0.0005 * 1.18)) = 99.92..., not the 100.00 the bare ask would allow
+        self.assertEqual(opportunity.amount, D("99.92"))
+        self.assertLessEqual(opportunity.amount * controller.buy_cost_per_unit(opportunity),
+                             self.balances[("csx", "INR")])
+
+    async def test_two_pairs_cannot_both_spend_the_same_balance_in_one_tick(self):
+        """
+        Review finding: each pair is sized against the whole balance while pricing, so without a
+        running total the second attempt is funded with money the first one has already spent.
+        """
+        other = "ETH-INR"
+        self.books[("csx", other)] = FakeBook("98.90", "500", "99.00", "500")
+        self.books[("wazirx", other)] = FakeBook("100.00", "500", "100.10", "500")
+        self.balances[("csx", "INR")] = D("9900")         # enough for ONE attempt, not two
+        self.balances[("csx", "ETH")] = D("1000")
+        self.balances[("wazirx", "ETH")] = D("1000")
+        # The total budget must not be what stops the second pair, or this proves nothing.
+        controller = self.controller(trading_pairs=[PAIR, other], order_amount_quote=D("9000"),
+                                     total_amount_quote=D("100000"))
+
+        await controller.update_processed_data()
+        actions = controller.determine_executor_actions()
+
+        self.assertEqual(len(actions), 1)                 # not two attempts on one balance
+        # processed_data["skips"] is a snapshot from the pricing pass, so the reason this one was
+        # refused — which happens while actions are chosen — is only on the controller itself.
+        skipped = [reason for reason in controller._skips if "already committed" in reason]
+        self.assertEqual(skipped, [f"{other}: balance already committed to another pair this tick"])
 
     # ── the total budget ─────────────────────────────────────────────────────
 

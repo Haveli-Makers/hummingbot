@@ -50,6 +50,16 @@ class CrossArbExecutorTests(IsolatedAsyncioWrapperTestCase):
             self.strategy.advance(seconds)
         await executor.control_task()
 
+    async def settle(self, executor: CrossArbExecutor):
+        """
+        Wait out the cancelled-order watch window, after which a settled attempt closes.
+
+        Any attempt that cancelled an order sits in WATCHING first: a venue can confirm a cancel
+        and fill that order half a minute later, and closing before then leaves the fill unmatched
+        on the venue. Attempts where both legs simply filled never go through this.
+        """
+        await self.tick(executor, seconds=float(executor.config.cancelled_order_watch_seconds) + 1)
+
     # ── the happy path ────────────────────────────────────────────────────────
 
     async def test_both_legs_fill_and_the_result_is_measured(self):
@@ -124,6 +134,11 @@ class CrossArbExecutorTests(IsolatedAsyncioWrapperTestCase):
         self.strategy.order("sell-2").cancel()
         await self.tick(executor, seconds=1)       # CLEANUP -> RECONCILE
         await self.tick(executor)
+        # Nothing filled, but both orders were cancelled, so the attempt is not done with them yet:
+        # a cancelled order that fills later would leave a one-sided position behind.
+        self.assertEqual(executor.phase, CrossArbPhase.WATCHING)
+        self.assertIsNone(executor.close_type)
+        await self.settle(executor)
         self.assertEqual(executor.close_type, CloseType.EXPIRED)
         self.assertEqual(executor.get_net_pnl_quote(), D("0"))
 
@@ -161,6 +176,78 @@ class CrossArbExecutorTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(executor.result.imbalance_base, D("-1"))
         await self.tick(executor)
         self.assertEqual(self.strategy.sent[-1][2], TradeType.BUY)   # buys the short back
+
+    async def test_no_unwind_while_a_leg_can_still_fill(self):
+        """
+        Cleanup gives up on a cancel it cannot confirm and moves on to reconcile. Unwinding there
+        would be sizing against an amount that can still change: the "cancelled" leg fills, we are
+        mismatched the other way, and each correction pays the spread plus 1% TDS on the sale.
+        """
+        executor = self.make(fill_timeout=10, cleanup_timeout=5, flatten_timeout=60)
+        await self.tick(executor)
+        self.strategy.order("buy-1").fill()              # bought 1; the sell is still open
+        await self.tick(executor, seconds=11)            # WAITING -> CLEANUP, cancel sent
+        self.assertEqual(executor.phase, CrossArbPhase.CLEANUP)
+        await self.tick(executor, seconds=6)             # the venue never confirmed the cancel
+        self.assertEqual(executor.phase, CrossArbPhase.RECONCILE)
+        await self.tick(executor)
+        self.assertEqual(len(self.strategy.sent), 2)     # no unwind: the sell can still fill
+
+        self.strategy.order("sell-2").fill()             # and it does
+        await self.tick(executor)
+        self.assertEqual(executor.result.imbalance_base, D("0"))
+        self.assertEqual(len(self.strategy.sent), 2)     # the two sides matched on their own
+
+    async def test_a_leg_that_will_not_close_is_handed_over_not_unwound(self):
+        """Past the deadline the leg is still open, so the remainder is kept rather than guessed at."""
+        executor = self.make(fill_timeout=10, cleanup_timeout=5, flatten_timeout=5)
+        await self.tick(executor)
+        self.strategy.order("buy-1").fill()
+        await self.tick(executor, seconds=11)            # cleanup
+        await self.tick(executor, seconds=6)             # cleanup deadline -> reconcile
+        await self.tick(executor, seconds=6)             # reconcile deadline, sell still open
+        await self.settle(executor)
+        self.assertEqual(executor.close_type, CloseType.POSITION_HOLD)
+        self.assertEqual(len(self.strategy.sent), 2)     # never traded against a moving amount
+        self.assertIn("still open", executor.get_custom_info()["close_reason"])
+
+    async def test_a_partial_fill_before_the_cancel_is_not_a_late_fill(self):
+        """
+        Anything filled on a cancelled order used to count as a late fill. That is the ordinary
+        partial: it raised a false alarm and skipped the settle pause, going into reconcile with
+        the order still open — which is where an unwind could overshoot.
+        """
+        executor = self.make(fill_timeout=10)
+        await self.tick(executor)
+        self.strategy.order("buy-1").fill()
+        self.strategy.order("sell-2").fill(amount=D("0.4"))   # partial, BEFORE the cancel
+        await self.tick(executor, seconds=11)                 # cleanup cancels the rest
+        self.strategy.order("sell-2").cancel()
+        await self.tick(executor, seconds=1)
+        self.assertFalse(any(o.late_fill_logged for o in executor._orders))
+
+    async def test_a_fill_after_the_attempt_settles_is_still_matched(self):
+        """
+        The attempt used to close about a quarter of a second after the cancel, so a fill arriving
+        later had nobody left to match it and the coin stayed on the venue. CoinDCX has confirmed a
+        cancel and filled the same order 30 seconds afterwards.
+        """
+        executor = self.make(fill_timeout=10)
+        await self.tick(executor)
+        await self.tick(executor, seconds=11)          # nothing filled; both legs cancelled
+        self.strategy.order("buy-1").cancel()
+        self.strategy.order("sell-2").cancel()
+        await self.tick(executor, seconds=1)           # CLEANUP -> RECONCILE
+        await self.tick(executor)
+        self.assertEqual(executor.phase, CrossArbPhase.WATCHING)
+        self.assertIsNone(executor.close_type)
+
+        self.strategy.order("buy-1").fill()            # the venue fills what it said it cancelled
+        await self.tick(executor, seconds=10)
+        self.assertTrue(any(o.late_fill_logged for o in executor._orders))
+        await self.tick(executor)
+        unwind = self.strategy.sent[-1]
+        self.assertEqual((unwind[2], unwind[3]), (TradeType.SELL, D("1")))   # the coin is sold back
 
     async def test_a_venue_reporting_filled_without_fills_is_believed(self):
         executor = self.make()
@@ -213,6 +300,7 @@ class CrossArbExecutorTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(self.strategy.sent[-1][0], "csx")
         self.strategy.order("sell-4").fill()
         await self.tick(executor)
+        await self.settle(executor)
         self.assertEqual(executor.close_type, CloseType.COMPLETED)
 
     async def unwind_order(self, executor):
@@ -254,6 +342,7 @@ class CrossArbExecutorTests(IsolatedAsyncioWrapperTestCase):
         self.strategy.order("sell-2").cancel()
         await self.tick(executor, seconds=1)
         await self.tick(executor)
+        await self.settle(executor)
         self.assertEqual(executor.close_type, CloseType.POSITION_HOLD)
         self.assertEqual(executor.result.imbalance_base, D("1"))
         self.assertEqual(len([s for s in self.strategy.sent if s[3] == D("1")]), 2)  # no third order
@@ -271,6 +360,7 @@ class CrossArbExecutorTests(IsolatedAsyncioWrapperTestCase):
         self.strategy.order("sell-2").cancel()
         await self.tick(executor, seconds=1)
         await self.tick(executor)
+        await self.settle(executor)
         self.assertEqual(executor.close_type, CloseType.POSITION_HOLD)
 
         # 0.3 x (102 - 100), less 1% TDS on the 0.3 sold at 102: 0.6 - 0.306
@@ -290,7 +380,12 @@ class CrossArbExecutorTests(IsolatedAsyncioWrapperTestCase):
         await self.tick(executor)
         self.assertEqual(executor.close_type, CloseType.EARLY_STOP)
 
-    async def test_leftover_below_the_venue_minimum_is_reported_not_traded(self):
+    async def test_leftover_below_the_venue_minimum_is_held_not_called_a_success(self):
+        """
+        No order can be sent for it, so the coin stays ours. Reporting COMPLETED would tell the
+        controller the attempt went fine: it would clear the failure count and keep trading the
+        pair, stacking one unsellable leftover on the next.
+        """
         # dust_threshold below the venue's own 10 INR minimum: the leftover is worth chasing by
         # our rules, but no venue would accept the order.
         executor = self.make(fill_timeout=10, dust_threshold_quote=D("1"))
@@ -301,9 +396,12 @@ class CrossArbExecutorTests(IsolatedAsyncioWrapperTestCase):
         self.strategy.order("sell-2").cancel()
         await self.tick(executor, seconds=1)
         await self.tick(executor)
-        self.assertEqual(executor.close_type, CloseType.COMPLETED)
+        await self.settle(executor)
+        self.assertEqual(executor.close_type, CloseType.POSITION_HOLD)
         self.assertEqual(len(self.strategy.sent), 2)           # nothing that would be rejected
         self.assertIn("below the venue minimum", executor.get_custom_info()["close_reason"])
+        # Handed to the framework as a position, which is what pauses the pair.
+        self.assertEqual(executor.get_custom_info()["held_position_orders"][0]["executed_amount_base"], D("0.05"))
 
     # ── balances, sizing and sequencing ───────────────────────────────────────
 
@@ -313,6 +411,22 @@ class CrossArbExecutorTests(IsolatedAsyncioWrapperTestCase):
         await executor.validate_sufficient_balance()
         self.assertEqual(executor.close_type, CloseType.INSUFFICIENT_BALANCE)
         self.assertEqual(self.strategy.sent, [])
+
+    async def test_the_balance_check_uses_the_price_the_order_will_carry(self):
+        """
+        The order goes out slippage_ticks past the cap, so checking the cap passes an attempt the
+        venue then refuses for want of a few paise — and with the sell already out, that is the
+        one-sided trade this executor exists to avoid.
+        """
+        self.csx.balances["INR"] = D("100")          # exactly 1 x the 100.00 cap, nothing spare
+        executor = self.make(slippage_ticks=2)       # the buy will be priced at 100.02
+        await executor.validate_sufficient_balance()
+        self.assertEqual(executor.close_type, CloseType.INSUFFICIENT_BALANCE)
+
+        self.csx.balances["INR"] = D("100.02")
+        executor = self.make(slippage_ticks=2)
+        await executor.validate_sufficient_balance()
+        self.assertIsNone(executor.close_type)
 
     async def test_sequential_mode_sizes_the_second_leg_to_the_first_fill(self):
         executor = self.make(leg_order=LegOrder.SELL_FIRST)
@@ -344,6 +458,38 @@ class CrossArbExecutorTests(IsolatedAsyncioWrapperTestCase):
         executor.early_stop(keep_position=True)
         self.assertEqual(executor.close_type, CloseType.POSITION_HOLD)
         self.assertEqual(len(self.strategy.sent), 2)
+
+    async def test_early_stop_that_cannot_flatten_still_closes_the_attempt(self):
+        """
+        Flattening can end the attempt inside early_stop — no venue price, or a leftover under the
+        minimum. Setting SHUTTING_DOWN afterwards overwrote that ending, leaving the executor
+        neither active nor closed, with no control loop left to finish it: anything waiting for
+        executors to close on shutdown would wait forever.
+        """
+        executor = self.make(dust_threshold_quote=D("1"))
+        await self.tick(executor)
+        self.strategy.order("buy-1").fill(amount=D("0.05"))   # 5 INR: over our dust, under the venue's 10
+        executor.early_stop()
+        self.assertEqual(executor._status, RunnableStatus.TERMINATED)
+        self.assertTrue(executor.is_closed)
+        self.assertEqual(executor.close_type, CloseType.POSITION_HOLD)
+        self.assertEqual(len(self.strategy.sent), 2)          # nothing the venue would reject
+
+    async def test_early_stop_while_watching_closes_with_the_real_outcome(self):
+        """A settled attempt that is only waiting out a cancel is not an early stop."""
+        executor = self.make(fill_timeout=10)
+        await self.tick(executor)
+        self.strategy.order("buy-1").fill()
+        self.strategy.order("sell-2").fill()
+        await self.tick(executor, seconds=11)
+        await self.tick(executor, seconds=1)
+        executor._orders[1].cancel_sent_at = self.strategy.current_timestamp   # a cancel went out
+        await self.tick(executor)
+        self.assertEqual(executor.phase, CrossArbPhase.WATCHING)
+
+        executor.early_stop()
+        self.assertEqual(executor.close_type, CloseType.COMPLETED)
+        self.assertEqual(executor._status, RunnableStatus.TERMINATED)
 
     async def test_shutdown_gives_up_loudly_rather_than_hanging(self):
         executor = self.make()

@@ -1,10 +1,11 @@
 import logging
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 from hummingbot.core.data_type.common import OrderType, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketOrderFailureEvent, SellOrderCreatedEvent
 from hummingbot.logger import HummingbotLogger
 from hummingbot.strategy.script_strategy_base import ScriptStrategyBase
@@ -32,6 +33,9 @@ class ArbOrder:
     price: Decimal
     amount: Decimal
     cancel_sent_at: Optional[float] = None
+    # What had already filled when the cancel went out. A partial fill before the cancel is
+    # ordinary; only what arrives after it is a late fill, and the two look identical without this.
+    filled_at_cancel: Decimal = s_decimal_0
     failed: bool = False
     late_fill_logged: bool = False
     assumed_full_fill: bool = False
@@ -123,6 +127,9 @@ class CrossArbExecutor(ExecutorBase):
         # fallback rather than being ruled out.
         self._leg_refused: set = set()
         self._end_reason: str = ""
+        # Set when the attempt has settled but a cancelled order is still being watched: the close
+        # type and reason to use once the watch window ends (see _finish).
+        self._pending_close: Optional[Tuple[CloseType, str]] = None
 
     # ── small helpers ─────────────────────────────────────────────────────────
 
@@ -310,10 +317,51 @@ class CrossArbExecutor(ExecutorBase):
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
+    def _buy_quote_needed(self) -> Decimal:
+        """
+        What the buy leg will really take out of the quote balance.
+
+        Not order_amount * buy_price_cap: the order goes out at the cap plus slippage_ticks, and a
+        venue that charges its fee on top of the trade wants that too. Checking the smaller figure
+        lets the attempt start and the venue then refuse the order — and with the sell already out,
+        a refused buy is exactly the one-sided trade this executor exists to prevent.
+        """
+        market = self.config.buying_market
+        price = self._with_slippage(TradeType.BUY, self.config.buy_price_cap,
+                                    market.connector_name, market.trading_pair)
+        amount = self.config.order_amount
+        return amount * price + self._fee_charged_on_top(market.connector_name, market.trading_pair,
+                                                         amount, price)
+
+    def _fee_charged_on_top(self, connector_name: str, trading_pair: str, amount: Decimal,
+                            price: Decimal) -> Decimal:
+        """
+        Quote a venue adds to a buy, when it charges the fee on top instead of taking it out of the
+        coin delivered. The connector's own fee model knows which it is, so ask it rather than
+        assuming; a venue we cannot ask contributes nothing.
+        """
+        try:
+            fee = self.connectors[connector_name].get_fee(
+                base_currency=self.config.base_asset,
+                quote_currency=self.config.quote_asset,
+                order_type=OrderType.LIMIT,
+                order_side=TradeType.BUY,
+                amount=amount,
+                price=price,
+                is_maker=False,
+            )
+            if not isinstance(fee, AddedToCostTradeFee):
+                return s_decimal_0  # deducted from the coin received: no extra quote needed
+            return fee.fee_amount_in_token(
+                trading_pair=trading_pair, price=price, order_amount=amount,
+                token=self.config.quote_asset, exchange=self.connectors[connector_name])
+        except Exception:  # noqa: BLE001 - a fee we cannot price must not block the attempt
+            return s_decimal_0
+
     async def validate_sufficient_balance(self):
         """Both sides must be funded before anything is sent; a rejected leg is a one-sided trade."""
         buy_market, sell_market = self.config.buying_market, self.config.selling_market
-        quote_needed = self.config.order_amount * self.config.buy_price_cap
+        quote_needed = self._buy_quote_needed()
         quote_available = self.connectors[buy_market.connector_name].get_available_balance(self.config.quote_asset)
         base_available = self.connectors[sell_market.connector_name].get_available_balance(self.config.base_asset)
         if quote_available < quote_needed:
@@ -355,6 +403,8 @@ class CrossArbExecutor(ExecutorBase):
             self._control_cleanup()
         elif self._phase == CrossArbPhase.RECONCILE:
             self._control_reconcile()
+        elif self._phase == CrossArbPhase.WATCHING:
+            self._control_watching()
 
     # ── phase 1: placing ──────────────────────────────────────────────────────
 
@@ -448,6 +498,10 @@ class CrossArbExecutor(ExecutorBase):
         self._cancel_unfinished_orders()
 
     def _cancel_unfinished_orders(self):
+        # Attach first, so filled_at_cancel below is the venue's view and not a stale zero. A
+        # refusal event can start a cleanup between control ticks, and an unattached order looks
+        # like an order that never filled — which would then read as a late fill on the next pass.
+        self._attach_orders()
         for order in self._orders:
             if order.cancel_sent_at is not None or self._is_done(order) or not order.order_id:
                 continue
@@ -455,6 +509,7 @@ class CrossArbExecutor(ExecutorBase):
                                f"{order.connector_name}")
             self._strategy.cancel(order.connector_name, order.trading_pair, order.order_id)
             order.cancel_sent_at = self.now
+            order.filled_at_cancel = self._filled_base(order)
 
     def _control_cleanup(self):
         self._cancel_unfinished_orders()
@@ -515,6 +570,25 @@ class CrossArbExecutor(ExecutorBase):
         if active_flatten:
             return  # wait for it; the deadline below still applies
 
+        legs_working = [o for o in self._orders if o.role == "leg" and not self._is_done(o)]
+        if legs_working:
+            # An unwind sized now can overshoot into a mismatch the other way: the open leg can
+            # still fill, and then the correction itself is the position. Reconcile is reached with
+            # legs open in two ways — the cleanup deadline, and a late fill — so this is an ordinary
+            # case, not a corner one. Keep cancelling and wait. (Only legs are live here: any
+            # flatten order returned above, so this cancels nothing we have just sent.)
+            self._cancel_unfinished_orders()
+            if not self._reconcile_timed_out():
+                return
+            # Past the deadline and the venue still will not let go of the leg. Trading against an
+            # amount that can still change is how the repeated-unwind spiral starts, so hand the
+            # remainder over instead: the controller pauses the pair and someone looks at it.
+            self._mark_held()
+            self._finish(CloseType.POSITION_HOLD,
+                         f"mismatch of {imbalance} {self.config.base_asset} with a leg still open "
+                         f"past the deadline; kept rather than unwound against a moving amount")
+            return
+
         if self._reconcile_timed_out() or self._flatten_attempts > self.config.max_retries:
             self._finish(CloseType.FAILED,
                          f"could not flatten a mismatch of {imbalance} {self.config.base_asset}")
@@ -546,11 +620,14 @@ class CrossArbExecutor(ExecutorBase):
                      or (rules is not None and (quantized < (rules.min_order_size or s_decimal_0)
                                                 or quantized * price < (rules.min_notional_size or s_decimal_0))))
         if too_small:
-            # Below the venue's own minimum there is no order to send. Say so plainly: the
-            # controller reports it and the operator clears it by hand.
-            self._finish(CloseType.COMPLETED,
+            # Below the venue's own minimum there is no order to send, so the coin stays ours.
+            # Reporting that as COMPLETED would be a lie the controller believes: it would reset the
+            # failure count and carry on, stacking one unsellable leftover on the next. Hand it over
+            # as a held position instead, which pauses the pair until someone clears it by hand.
+            self._mark_held()
+            self._finish(CloseType.POSITION_HOLD,
                          f"leftover {amount} {self.config.base_asset} is below the venue minimum and "
-                         f"cannot be traded away")
+                         f"cannot be traded away; kept for the operator")
             return
         self._flatten_attempts += 1
         self._place(side, quantized, price, connector_name, trading_pair, role="flatten")
@@ -629,25 +706,80 @@ class CrossArbExecutor(ExecutorBase):
         CoinDCX has confirmed a cancel and filled the same order 30 seconds later. Because every
         amount here is summed from the orders themselves, such a fill is counted automatically —
         this only makes sure it is noticed, and that we are still in a phase that can act on it.
+
+        Only what fills AFTER the cancel went out counts. An order that was already part-filled when
+        we cancelled it is the ordinary case, and treating that as a late fill would raise a false
+        alarm on nearly every cleanup and cut the cancel-settle pause short.
         """
         for order in self._orders:
             if order.cancel_sent_at is None or order.late_fill_logged:
                 continue
-            if self._filled_base(order) <= s_decimal_0:
+            late = self._filled_base(order) - order.filled_at_cancel
+            if late <= s_decimal_0:
                 continue
             order.late_fill_logged = True
             self.logger().warning(
-                f"{self._tag} order {order.order_id} on {order.connector_name} filled "
-                f"{self._filled_base(order)} AFTER we asked to cancel it. Counting it and "
-                f"re-checking the balance between the two sides.")
+                f"{self._tag} order {order.order_id} on {order.connector_name} filled {late} more "
+                f"AFTER we asked to cancel it. Counting it and re-checking the balance between the "
+                f"two sides.")
             if self._phase == CrossArbPhase.DONE:
                 continue
+            # Including from WATCHING: a late fill is exactly what that phase is waiting for, and
+            # the two sides have to be matched again now that the amounts have moved.
+            self._pending_close = None
             self._phase = CrossArbPhase.RECONCILE
             self._reconcile_started_at = self.now
 
     # ── finishing ─────────────────────────────────────────────────────────────
 
+    def _watch_deadline(self) -> Optional[float]:
+        """When the last cancelled order stops being watched, or None if nothing was cancelled."""
+        last_cancel = max((o.cancel_sent_at for o in self._orders if o.cancel_sent_at is not None),
+                          default=None)
+        if last_cancel is None or self.config.cancelled_order_watch_seconds <= 0:
+            return None
+        return last_cancel + self.config.cancelled_order_watch_seconds
+
+    def _should_keep_watching(self) -> bool:
+        """
+        Whether to stay open after settling, waiting out a cancelled order.
+
+        Closing the moment the numbers balance is what lets a late fill land on a venue with nobody
+        left to match it — the attempt reports COMPLETED and the position is real. Shutdown is the
+        exception: the framework takes the connectors away in seconds, so there is nothing to wait
+        with, and _control_shutdown has its own deadline.
+        """
+        if self._status == RunnableStatus.SHUTTING_DOWN:
+            return False
+        deadline = self._watch_deadline()
+        return deadline is not None and self.now < deadline
+
+    def _control_watching(self):
+        """
+        Settled, but holding the attempt open until the cancelled orders stop being a risk.
+
+        A late fill does not land here: _watch_cancelled_orders sends it back to RECONCILE, with
+        the pending close cleared, so the two sides get matched again before anything closes.
+        """
+        deadline = self._watch_deadline()
+        if deadline is not None and self.now < deadline:
+            self._cancel_unfinished_orders()
+            return
+        close_type, reason = self._pending_close or (CloseType.COMPLETED, "both sides matched")
+        self._pending_close = None
+        self._finish(close_type, reason)
+
     def _finish(self, close_type: CloseType, reason: str):
+        if self._should_keep_watching():
+            # Settled on the numbers, but a cancel is still only a claim. Hold the attempt open
+            # until the watch window ends; _control_watching finishes it with this outcome.
+            if self._phase != CrossArbPhase.WATCHING:
+                self.logger().info(
+                    f"{self._tag} {close_type.name} on the numbers ({reason}); watching the cancelled "
+                    f"order(s) for {self.config.cancelled_order_watch_seconds}s before closing")
+            self._pending_close = (close_type, reason)
+            self._phase = CrossArbPhase.WATCHING
+            return
         result = self.result
         self._end_reason = reason
         self.close_type = close_type
@@ -676,13 +808,26 @@ class CrossArbExecutor(ExecutorBase):
         # Read the venue's view before deciding anything: this can be called before a single
         # control tick has run, and an unattached order looks like an order that never filled.
         self._attach_orders()
+        # SHUTTING_DOWN before anything else below can finish the attempt. _place_flatten_order can
+        # end it outright (no venue price, or a leftover under the minimum), and setting the status
+        # afterwards would overwrite the TERMINATED that ended it — leaving the executor neither
+        # active nor closed, with no loop left to finish it. It also keeps _finish from lingering in
+        # WATCHING: there is no time for that once the framework has asked us to stop.
+        self._status = RunnableStatus.SHUTTING_DOWN
         self._shutdown_deadline = self.now + self.SHUTDOWN_SECONDS
         self._cancel_unfinished_orders()
+
+        if self._pending_close is not None:
+            # Already settled and only waiting out a cancelled order. Close with the real outcome
+            # rather than calling a finished attempt an early stop.
+            close_type, reason = self._pending_close
+            self._pending_close = None
+            self._finish(close_type, reason)
+            return
 
         if keep_position:
             self.close_type = CloseType.POSITION_HOLD
             self._end_reason = "stopped with the position kept on purpose"
-            self._status = RunnableStatus.SHUTTING_DOWN
             return
 
         self.close_type = CloseType.EARLY_STOP
@@ -690,7 +835,6 @@ class CrossArbExecutor(ExecutorBase):
         imbalance = self.result.imbalance_base
         if not self._imbalance_is_dust(imbalance) and self.config.mismatch_policy == MismatchPolicy.FLATTEN:
             self._place_flatten_order(imbalance)
-        self._status = RunnableStatus.SHUTTING_DOWN
 
     def _control_shutdown(self):
         if self.close_type == CloseType.POSITION_HOLD:

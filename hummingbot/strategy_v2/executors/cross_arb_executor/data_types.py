@@ -21,6 +21,7 @@ class CrossArbPhase(str, Enum):
     WAITING = "waiting"          # watching both legs fill
     CLEANUP = "cleanup"          # cancelling what did not fill, and verifying the cancel
     RECONCILE = "reconcile"      # matching the two sides and fixing any difference
+    WATCHING = "watching"        # settled, but a cancelled order is still watched for a late fill
     DONE = "done"
 
 
@@ -77,6 +78,12 @@ class CrossArbExecutorConfig(ExecutorConfigBase):
     # A cancel acknowledgement is a claim, not proof: CoinDCX has confirmed a cancel and filled
     # the same order 30 s later. Cancelled orders stay under watch for this long, and anything
     # that fills in that window is counted as ours.
+    #
+    # cancel_settle_delay is the short pause before acting on the numbers at all.
+    # cancelled_order_watch_seconds keeps the attempt open after it has otherwise finished, so a
+    # fill that lands late still gets matched instead of being left on the venue. The attempt holds
+    # its budget and blocks its pair for that long, so lower it to trade faster, or set it to 0 to
+    # close as soon as the numbers balance.
     cancel_settle_delay: float = Field(default=0.25)
     cancelled_order_watch_seconds: float = Field(default=30.0)
 

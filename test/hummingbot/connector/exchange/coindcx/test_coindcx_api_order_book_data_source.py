@@ -369,3 +369,175 @@ class CoinDCXAPIOrderBookDataSourceUnitTests(IsolatedAsyncioWrapperTestCase):
             self.assertEqual(7435.4, book.last_trade_price)
         finally:
             tracker.stop()
+
+
+class CoinDCXPerPairOrderBookRefreshTests(IsolatedAsyncioWrapperTestCase):
+    """
+    A pair whose stream goes quiet has its book read from REST, even while the other pairs keep streaming: the base
+    class's one timer for all pairs never fired then, and that pair's book stayed frozen.
+    """
+    level = 0
+
+    def setUp(self):
+        super().setUp()
+        connector = MagicMock()
+        connector.trading_pair_associated_to_exchange_symbol = AsyncMock(
+            side_effect=lambda symbol: {"SOLINR": "SOL-INR", "BTCINR": "BTC-INR"}[symbol])
+        self.source = CoinDCXAPIOrderBookDataSource(trading_pairs=["SOL-INR", "BTC-INR"], connector=connector,
+                                                    api_factory=MagicMock())
+        self.now = 1795517780.0
+        self.source._time = lambda: self.now
+        self.source._order_book_snapshot = AsyncMock(side_effect=lambda trading_pair: f"REST book of {trading_pair}")
+        self.output: asyncio.Queue = asyncio.Queue()
+        self.log_records = []
+        self.source.logger().setLevel(1)
+        self.source.logger().addHandler(self)
+
+    def tearDown(self):
+        self.source.logger().removeHandler(self)
+        super().tearDown()
+
+    def handle(self, record):
+        self.log_records.append(record)
+
+    def logged(self, level: str, message: str) -> bool:
+        return any(record.levelname == level and record.getMessage() == message for record in self.log_records)
+
+    async def stream(self, *symbols: str, every: float = 3.0):
+        """The stream sends a depth snapshot of each of these markets in turn, one every `every` seconds."""
+        for symbol in symbols:
+            self.now += every
+            self.source._message_queue[CONSTANTS.DEPTH_SNAPSHOT_EVENT_TYPE].put_nowait(dict(DEPTH_SNAPSHOT, s=symbol))
+            for _ in range(10):  # lets the listener take the message in
+                await asyncio.sleep(0)
+
+    def books(self) -> list:
+        """What the listener passed on: the pair of each stream snapshot, and the REST reads."""
+        books = []
+        while not self.output.empty():
+            book = self.output.get_nowait()
+            books.append(book if isinstance(book, str) else book.trading_pair)
+        return books
+
+    async def listening(self, *streams):
+        """Runs the snapshot listener while the stream sends each of these runs of snapshots (see stream)."""
+        listener = asyncio.create_task(self.source.listen_for_order_book_snapshots(None, self.output))
+        try:
+            await asyncio.sleep(0)  # the listener starts: every pair counts from now
+            for symbols in streams:
+                await self.stream(*symbols)
+        finally:
+            listener.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await listener
+
+    async def test_a_quiet_pair_is_read_from_rest_while_another_keeps_streaming(self):
+        await self.listening(["SOLINR"] * 4)  # BTCINR sends nothing for 12 s
+
+        self.assertEqual(["SOL-INR"] * 4 + ["REST book of BTC-INR"], self.books())
+        self.source._order_book_snapshot.assert_awaited_once_with(trading_pair="BTC-INR")
+        self.assertTrue(self.logged("WARNING", "CoinDCX's stream sent no BTC-INR order book for 12 s. Reading it from "
+                                               "REST every 10 s until the stream sends it again."))
+
+    async def test_a_pair_back_on_the_stream_is_no_longer_read_from_rest(self):
+        # BTC-INR is read from REST at 12 s, and streams again from 15 s.
+        await self.listening(["SOLINR"] * 4, ["BTCINR", "SOLINR", "BTCINR", "SOLINR"])
+
+        self.assertEqual(1, self.source._order_book_snapshot.await_count)
+        self.assertTrue(self.logged("INFO", "CoinDCX's stream is sending the BTC-INR order book again."))
+        self.assertEqual(set(), self.source._stalled_pairs)
+
+    async def test_with_the_whole_stream_quiet_every_pair_is_read_and_warned_about_once(self):
+        self.assertEqual(10, self.source._seconds_until_an_order_book_is_stale())  # every pair counts from now
+        for _ in range(3):  # 10, 20 and 30 s without a message
+            self.now += 10
+            self.assertEqual(0, self.source._seconds_until_an_order_book_is_stale())
+            await self.source._refresh_stale_order_books(self.output)
+
+        self.assertEqual(["REST book of SOL-INR", "REST book of BTC-INR"] * 3, self.books())
+        self.assertEqual(2, sum(1 for record in self.log_records if record.levelname == "WARNING"))
+
+    async def test_a_failed_rest_read_is_tried_again_after_ten_seconds_not_at_once(self):
+        self.source._order_book_snapshot = AsyncMock(side_effect=IOError("Connection reset by peer"))
+        self.source._last_snapshot_time = {"SOL-INR": self.now, "BTC-INR": self.now - 11}
+
+        await self.source._refresh_stale_order_books(self.output)  # BTC-INR
+        await self.source._refresh_stale_order_books(self.output)  # at once: nothing
+        self.now += 5
+        await self.source._refresh_stale_order_books(self.output)  # 5 s later: nothing
+        self.now += 5
+        await self.source._refresh_stale_order_books(self.output)  # 10 s later: BTC-INR again, and SOL-INR is due
+
+        self.assertEqual(["BTC-INR", "SOL-INR", "BTC-INR"],
+                         [call.kwargs["trading_pair"] for call in self.source._order_book_snapshot.await_args_list])
+        self.assertTrue(self.logged("WARNING", "Could not read the BTC-INR order book from REST: Connection reset by "
+                                               "peer. Trying again in 10 s."))
+        self.assertEqual(10, self.source._seconds_until_an_order_book_is_stale())
+
+
+class CoinDCXLastTradedPriceTests(IsolatedAsyncioWrapperTestCase):
+    """
+    OrderBookTracker reads again at once while a pair is missing from the last prices it got. A pair CoinDCX's ticker
+    doesn't list must not make it read the ticker back to back.
+    """
+    level = 0
+
+    def setUp(self):
+        super().setUp()
+        self.connector = MagicMock()
+        self.ticker_prices = {"SOL-INR": 7400.0}  # the ticker lists no XYZ-INR
+
+        async def ticker(trading_pairs):
+            await asyncio.sleep(0)
+            return {pair: price for pair, price in self.ticker_prices.items() if pair in trading_pairs}
+        self.connector.get_last_traded_prices = AsyncMock(side_effect=ticker)
+        self.source = CoinDCXAPIOrderBookDataSource(trading_pairs=["SOL-INR", "XYZ-INR"], connector=self.connector,
+                                                    api_factory=MagicMock())
+        self.log_records = []
+        self.source.logger().setLevel(1)
+        self.source.logger().addHandler(self)
+
+    def tearDown(self):
+        self.source.logger().removeHandler(self)
+        super().tearDown()
+
+    def handle(self, record):
+        self.log_records.append(record)
+
+    def warnings(self) -> list:
+        return [record.getMessage() for record in self.log_records if record.levelname == "WARNING"]
+
+    async def test_after_an_answer_without_a_pair_the_next_read_waits(self):
+        now = 1795517780.0
+        self.source._time = lambda: now
+        self.source._sleep = AsyncMock()
+
+        first = await self.source.get_last_traded_prices(["SOL-INR", "XYZ-INR"])
+        self.source._sleep.assert_not_awaited()
+        await self.source.get_last_traded_prices(["XYZ-INR"])  # at once: it waits first
+        self.source._sleep.assert_awaited_once_with(5.0)
+        now += 5
+        self.ticker_prices = {"SOL-INR": 7400.0, "XYZ-INR": 12.5}
+        await self.source.get_last_traded_prices(["XYZ-INR"])  # 5 s later: no wait
+        await self.source.get_last_traded_prices(["XYZ-INR"])  # it has a price now: no wait either
+
+        self.assertEqual({"SOL-INR": 7400.0}, first)
+        self.assertEqual(1, self.source._sleep.await_count)
+        self.assertEqual(["CoinDCX's ticker has no last traded price for XYZ-INR. Reading it again every 5 s; "
+                          "meanwhile the last price comes from the trade stream only."], self.warnings())
+
+    async def test_the_tracker_does_not_read_the_ticker_back_to_back(self):
+        self.source.LAST_TRADED_PRICE_RETRY_DELAY = 0.1
+        tracker = OrderBookTracker(data_source=self.source, trading_pairs=["SOL-INR", "XYZ-INR"])
+        tracker._order_books = {"SOL-INR": OrderBook(), "XYZ-INR": OrderBook()}
+        tracker._order_books_initialized.set()
+
+        loop = asyncio.create_task(tracker._update_last_trade_prices_loop())
+        await asyncio.sleep(0.5)
+        loop.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await loop
+
+        self.assertLessEqual(2, self.connector.get_last_traded_prices.await_count)
+        self.assertLessEqual(self.connector.get_last_traded_prices.await_count, 7)  # about one read per 0.1 s
+        self.assertEqual(7400.0, tracker.order_books["SOL-INR"].last_trade_price)

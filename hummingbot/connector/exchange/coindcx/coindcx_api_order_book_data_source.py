@@ -52,9 +52,15 @@ class CoinDCXAPIOrderBookDataSource(OrderBookTrackerDataSource):
     can put back levels that are gone.
     """
 
-    # If no depth-snapshot arrives for this long, the base class refreshes the order books from REST. CoinDCX sends one
-    # about every 3 s per pair, quiet markets included.
+    # A pair whose stream sends no depth-snapshot for this long has its order book read from REST, and again every
+    # this many seconds until the stream sends it again (see listen_for_order_book_snapshots). CoinDCX sends one about
+    # every 3 s per pair, quiet markets included.
     FULL_ORDER_BOOK_RESET_DELTA_SECONDS = 10
+    # OrderBookTracker reads the last traded price of each pair without a recent trade, and reads again at once while a
+    # pair is missing from the answer. A pair CoinDCX's ticker doesn't list (new, delisted or suspended) would have it
+    # read the ticker back to back, so after an answer that leaves a pair out the next read waits until this many
+    # seconds after it.
+    LAST_TRADED_PRICE_RETRY_DELAY = 5.0
     # A connection with no message at all for this long is stuck, and is dropped so that it reconnects. Seen through a
     # proxy on 28 Nov 2026: the stream went quiet for about 15 s before the connection dropped by itself.
     STREAM_SILENCE_TIMEOUT = 15.0
@@ -86,14 +92,35 @@ class CoinDCXAPIOrderBookDataSource(OrderBookTrackerDataSource):
         self._pair_code_to_trading_pair: Dict[str, str] = {}
         self._unknown_symbols: Set[str] = set()
         self._last_message_time = 0.0
+        # When each pair's order book last came, from the stream or (tried) from REST; see
+        # listen_for_order_book_snapshots. Pairs whose stream has stopped sending them, warned about once.
+        self._last_snapshot_time: Dict[str, float] = {}
+        self._stalled_pairs: Set[str] = set()
+        # See LAST_TRADED_PRICE_RETRY_DELAY. Pairs the ticker had no price for, warned about once.
+        self._next_last_traded_price_read = 0.0
+        self._pairs_without_last_price: Set[str] = set()
 
     async def get_last_traded_prices(self,
                                      trading_pairs: List[str],
                                      domain: Optional[str] = None) -> Dict[str, float]:
         """
-        Returns the last traded price for each trading pair.
+        Each pair's last traded price, from CoinDCX's ticker. A pair the ticker has no price for is left out, and the
+        next read then waits (see LAST_TRADED_PRICE_RETRY_DELAY).
         """
-        return await self._connector.get_last_traded_prices(trading_pairs=trading_pairs)
+        wait = self._next_last_traded_price_read - self._time()
+        if wait > 0:
+            await self._sleep(wait)
+        prices = await self._connector.get_last_traded_prices(trading_pairs=trading_pairs)
+        missing = [trading_pair for trading_pair in trading_pairs if trading_pair not in prices]
+        if missing:
+            self._next_last_traded_price_read = self._time() + self.LAST_TRADED_PRICE_RETRY_DELAY
+            newly_missing = [trading_pair for trading_pair in missing if trading_pair not in self._pairs_without_last_price]
+            if newly_missing:
+                self.logger().warning(f"CoinDCX's ticker has no last traded price for {', '.join(newly_missing)}. "
+                                      f"Reading it again every {self.LAST_TRADED_PRICE_RETRY_DELAY:g} s; meanwhile the "
+                                      f"last price comes from the trade stream only.")
+        self._pairs_without_last_price = (self._pairs_without_last_price | set(missing)) - set(prices)
+        return prices
 
     async def get_new_order_book(self, trading_pair: str) -> OrderBook:
         """
@@ -136,6 +163,65 @@ class CoinDCXAPIOrderBookDataSource(OrderBookTrackerDataSource):
         )
 
         return data
+
+    async def listen_for_order_book_snapshots(self, ev_loop: asyncio.AbstractEventLoop, output: asyncio.Queue):
+        """
+        Passes on the stream's depth snapshots, and reads from REST the order book of each pair that has had none for
+        FULL_ORDER_BOOK_RESET_DELTA_SECONDS. The base class waits for a snapshot of any pair instead, so a pair whose
+        channel went quiet while the others kept streaming would never be refreshed.
+        """
+        message_queue = self._message_queue[self._snapshot_messages_queue_key]
+        while True:
+            try:
+                wait = self._seconds_until_an_order_book_is_stale()
+                if wait > 0:
+                    try:
+                        snapshot_event = await asyncio.wait_for(message_queue.get(), timeout=wait)
+                    except asyncio.TimeoutError:
+                        continue
+                    await self._parse_order_book_snapshot_message(raw_message=snapshot_event, message_queue=output)
+                else:
+                    await self._refresh_stale_order_books(output)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.logger().exception("Unexpected error when processing public order book snapshots from exchange")
+                await self._sleep(1.0)
+
+    def _seconds_until_an_order_book_is_stale(self) -> float:
+        """
+        How long until a pair has had no order book for FULL_ORDER_BOOK_RESET_DELTA_SECONDS; 0 if one already has.
+        A pair counts from the first time it is checked here.
+        """
+        now = self._time()
+        last_times = [self._last_snapshot_time.setdefault(trading_pair, now) for trading_pair in self._trading_pairs]
+        if not last_times:
+            return float(self.FULL_ORDER_BOOK_RESET_DELTA_SECONDS)
+        return max(0.0, min(last_times) + self.FULL_ORDER_BOOK_RESET_DELTA_SECONDS - now)
+
+    async def _refresh_stale_order_books(self, output: asyncio.Queue):
+        """
+        Reads from REST the order book of each pair that has had none for FULL_ORDER_BOOK_RESET_DELTA_SECONDS. A failed
+        read is tried again after that long too, not at once.
+        """
+        now = self._time()
+        for trading_pair in list(self._trading_pairs):
+            silent_for = now - self._last_snapshot_time.setdefault(trading_pair, now)
+            if silent_for < self.FULL_ORDER_BOOK_RESET_DELTA_SECONDS:
+                continue
+            if trading_pair not in self._stalled_pairs:
+                self._stalled_pairs.add(trading_pair)
+                self.logger().warning(
+                    f"CoinDCX's stream sent no {trading_pair} order book for {silent_for:.0f} s. Reading it from REST "
+                    f"every {self.FULL_ORDER_BOOK_RESET_DELTA_SECONDS:g} s until the stream sends it again.")
+            self._last_snapshot_time[trading_pair] = now
+            try:
+                output.put_nowait(await self._order_book_snapshot(trading_pair=trading_pair))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.logger().warning(f"Could not read the {trading_pair} order book from REST: {str(e) or type(e).__name__}. "
+                                      f"Trying again in {self.FULL_ORDER_BOOK_RESET_DELTA_SECONDS:g} s.")
 
     async def listen_for_subscriptions(self):
         """
@@ -291,6 +377,10 @@ class CoinDCXAPIOrderBookDataSource(OrderBookTrackerDataSource):
         if trading_pair is not None:
             message_queue.put_nowait(CoinDCXOrderBook.snapshot_message_from_exchange(
                 raw_message, time.time(), {"trading_pair": trading_pair}))
+            self._last_snapshot_time[trading_pair] = self._time()
+            if trading_pair in self._stalled_pairs:
+                self._stalled_pairs.discard(trading_pair)
+                self.logger().info(f"CoinDCX's stream is sending the {trading_pair} order book again.")
 
     async def _trading_pair_for(self, symbol: Optional[str]) -> Optional[str]:
         """

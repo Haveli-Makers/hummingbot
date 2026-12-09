@@ -7,6 +7,7 @@ import json
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from hummingbot.connector.exchange.coindcx import coindcx_web_utils as web_utils
 from hummingbot.data_feed.candles_feed.coindcx_spot_candles import constants as CONSTANTS
 from hummingbot.data_feed.candles_feed.coindcx_spot_candles.coindcx_spot_candles import CoinDCXSpotCandles
 
@@ -29,6 +30,10 @@ class CoinDCXCandlesStreamTests(IsolatedAsyncioWrapperTestCase):
 
     def setUp(self):
         super().setUp()
+        # No CoinDCX connector with a proxy in this process: the stream connects directly (see the proxy tests).
+        patcher = patch.object(web_utils, "_connector_proxy_url", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.feed = CoinDCXSpotCandles(trading_pair="BTC-USDT", interval="1m", max_records=150)
         self.feed._ex_trading_pair = "B-BTC_USDT"
         self.log_records = []

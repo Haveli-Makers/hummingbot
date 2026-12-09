@@ -10,6 +10,24 @@ Connectors with proxy support today: `csx`, `ajaib` and `coindcx`, plus
 `coindcx_perpetual` for REST only (its Socket.IO streams still connect
 directly, see 3.4).
 
+The proxy covers the connector's own traffic. Candle feeds
+(`hummingbot/data_feed/candles_feed/`) are built by `CandlesFactory` from a
+trading pair and an interval, without the connector's settings, so most of them
+connect directly. Two use a proxy:
+
+- `coindcx`: REST and the Socket.IO stream go through the proxy of the CoinDCX
+  connector in the same process (its `coindcx_proxy_url`). The connector
+  records it in `coindcx_web_utils` when it is created, and the feed looks it
+  up for every connection, so the order they are made in doesn't matter. With
+  no CoinDCX connector made with a proxy (for example the api-server's candle
+  charts with no CoinDCX account that has one), the feed connects directly.
+  The last CoinDCX connector made with a proxy sets it, and one made without
+  a proxy never clears it, because hummingbot also makes CoinDCX connectors
+  without one (to list the trading pairs, and for the rate oracle). So after
+  removing `coindcx_proxy_url`, restart hummingbot to take the candles off the
+  proxy.
+- `ajaib`: reads its proxy from the `AJAIB_PROXY_URL` environment variable.
+
 **The solution:** route the connector's traffic through a proxy server that
 has a whitelisted IP.
 
@@ -476,6 +494,14 @@ hummingbot/connector/exchange/coindcx/coindcx_exchange.py                    ←
 hummingbot/connector/exchange/coindcx/coindcx_web_utils.py                   ← _build_connections_factory + build_proxy_session
 hummingbot/connector/exchange/coindcx/coindcx_api_order_book_data_source.py  ← a proxied session per Socket.IO connection
 hummingbot/connector/exchange/coindcx/coindcx_api_user_stream_data_source.py ← the same for the user stream
+```
+
+The CoinDCX candles feed takes the connector's proxy (see the top of this guide):
+
+```
+hummingbot/connector/exchange/coindcx/coindcx_web_utils.py                      ← set_connector_proxy_url / connector_proxy_url
+hummingbot/data_feed/candles_feed/coindcx_spot_candles/coindcx_spot_candles.py  ← REST and the stream through that proxy
+test/hummingbot/data_feed/candles_feed/coindcx_spot_candles/test_coindcx_spot_candles_proxy.py
 ```
 
 The shared infrastructure lives at:

@@ -48,7 +48,8 @@ class CoindcxExchange(ExchangePyBase):
     # "m", "o", "p", "q", "s" and "t" (both seen live on 28 Nov 2026). A fill the stream reports without a fee is read
     # from REST right away, which has it. If REST doesn't have the trade yet, it is read again after
     # STREAM_FILL_REST_DELAY seconds, then twice as long, up to STREAM_FILL_REST_ATTEMPTS reads; after that the
-    # stream's fill is recorded with the estimated fee.
+    # stream's fill is recorded with the estimated fee. A fill without a trade id ("t") is never recorded from the
+    # stream, as it couldn't be told apart from the same fill read from REST: REST is read for it the same way.
     STREAM_FILL_REST_ATTEMPTS = 3
     STREAM_FILL_REST_DELAY = 0.5
     # A failed network check (a REST call every 10 s) makes hummingbot stop and restart all of the connector's
@@ -74,6 +75,8 @@ class CoindcxExchange(ExchangePyBase):
         # Optional proxy for API keys bound to a whitelisted IP: REST and both Socket.IO streams go through it.
         # Set before super().__init__(), which builds the web assistants factory and the data sources.
         self._proxy_url = coindcx_proxy_url or ""
+        # The CoinDCX candles feed goes through the same proxy (see coindcx_web_utils.connector_proxy_url).
+        web_utils.set_connector_proxy_url(self._proxy_url)
         self._domain = domain
         self._trading_required = trading_required
         self._trading_pairs = trading_pairs
@@ -694,8 +697,8 @@ class CoindcxExchange(ExchangePyBase):
         CoinDCX sends it with short keys: "o" order id, "c" client order id, "t" trade id, "s" symbol, "p" price,
         "q" quantity, "T" time in ms, "m" buyer is maker, and on the documented stream host also "f" fee, "e" exchange
         code and "x" status. The long names of the REST trade history ("order_id", "price", ...) are read too.
-        A fill with a fee is recorded at once; one without is recorded from REST (see STREAM_FILL_REST_ATTEMPTS).
-        Fills of orders this connector doesn't track are ignored.
+        A fill with a fee and a trade id is recorded at once; any other is recorded from REST (see
+        STREAM_FILL_REST_ATTEMPTS). Fills of orders this connector doesn't track are ignored.
         """
         if not isinstance(trade_data, dict):
             return
@@ -709,14 +712,18 @@ class CoindcxExchange(ExchangePyBase):
         if tracked_order is None:
             return
 
+        trade_id = str(_field(trade_data, "t", "id") or "")
         fee_amount = _field(trade_data, "f", "fee_amount")
-        if fee_amount is not None:
+        if trade_id and fee_amount is not None:
             self._order_tracker.process_trade_update(
                 self._trade_update_from_stream(tracked_order, trade_data, Decimal(str(fee_amount))))
             return
-        trade_id = str(_field(trade_data, "t", "id") or "")
-        if trade_id in tracked_order.order_fills:
+        if not trade_id:
+            self.logger().warning(f"CoinDCX sent a fill of order {tracked_order.client_order_id} without a trade id; "
+                                  f"taking the order's fills from its trade history instead.")
+        elif trade_id in tracked_order.order_fills:
             return
+        # Fills without a trade id share the key "": they are never recorded from the stream, only read from REST.
         self._stream_fills.setdefault(tracked_order.client_order_id, {})[trade_id] = [trade_data, 0]
         task = self._stream_fill_tasks.get(tracked_order.client_order_id)
         if task is None or task.done():
@@ -725,29 +732,55 @@ class CoindcxExchange(ExchangePyBase):
 
     async def _record_stream_fills(self, order: InFlightOrder):
         """
-        Records from REST, with their fees, the fills the stream reported for this order without one; see
-        STREAM_FILL_REST_ATTEMPTS. Fills the stream reports while this runs are taken in as well.
+        Records from REST, with their fees, the fills the stream reported for this order without a fee or a trade id;
+        see STREAM_FILL_REST_ATTEMPTS. Fills the stream reports while this runs are taken in as well.
+
+        REST is read by the order's exchange id. A fill can arrive before the create-order response has given it (a
+        market order, or a limit order that crosses), so the fill's own "o" is used then; with neither, this waits for
+        the order's exchange id (see InFlightOrder.get_exchange_order_id).
         """
         pending = self._stream_fills.setdefault(order.client_order_id, {})
         delay = self.STREAM_FILL_REST_DELAY
         while pending:
-            for trade_update in await self._all_trade_updates_for_order(order):
-                self._order_tracker.process_trade_update(trade_update)
+            exchange_order_id = await self._exchange_order_id_for_stream_fills(order, pending)
+            if exchange_order_id:
+                for trade_update in await self._rest_trade_updates(order, exchange_order_id):
+                    self._order_tracker.process_trade_update(trade_update)
             for trade_id, entry in list(pending.items()):
                 entry[1] += 1
-                if trade_id in order.order_fills:
+                if trade_id and trade_id in order.order_fills:
                     del pending[trade_id]
                 elif entry[1] >= self.STREAM_FILL_REST_ATTEMPTS:
-                    self.logger().warning(
-                        f"Fill {trade_id} of order {order.client_order_id} isn't in CoinDCX's trade history after "
-                        f"{entry[1]} reads; recording it from the stream with an estimated fee.")
-                    self._order_tracker.process_trade_update(self._trade_update_from_stream(order, entry[0], None))
+                    if trade_id:
+                        self.logger().warning(
+                            f"Fill {trade_id} of order {order.client_order_id} isn't in CoinDCX's trade history after "
+                            f"{entry[1]} reads; recording it from the stream with an estimated fee.")
+                        self._order_tracker.process_trade_update(self._trade_update_from_stream(order, entry[0], None))
                     del pending[trade_id]
             if pending:
                 await self._sleep(delay)
                 delay = min(delay * 2, 4 * self.STREAM_FILL_REST_DELAY)
         self._stream_fills.pop(order.client_order_id, None)
         self._stream_fill_tasks.pop(order.client_order_id, None)
+
+    async def _exchange_order_id_for_stream_fills(self, order: InFlightOrder,
+                                                  pending: Dict[str, list]) -> Optional[str]:
+        """
+        The exchange id to read the order's fills from REST by: the order's own, else the "o" of a fill the stream
+        sent, else the order's own once the create-order response gives it. None if that doesn't come in time.
+        """
+        if order.exchange_order_id:
+            return order.exchange_order_id
+        for trade_data, _ in pending.values():
+            exchange_order_id = str(_field(trade_data, "o", "order_id") or "")
+            if exchange_order_id:
+                return exchange_order_id
+        try:
+            return await order.get_exchange_order_id()
+        except asyncio.TimeoutError:
+            self.logger().warning(f"Order {order.client_order_id} still has no CoinDCX order id, so its fills can't be "
+                                  f"read from REST yet.")
+            return None
 
     def _quote_fee(self, order: InFlightOrder, fee_amount: Decimal) -> TradeFeeBase:
         """A fill's fee as CoinDCX reports it: in the quote currency (live, 28 Nov 2026: 0.05% of the INR value)."""
@@ -786,7 +819,7 @@ class CoindcxExchange(ExchangePyBase):
         return TradeUpdate(
             trade_id=str(trade.get("id", "")),
             client_order_id=order.client_order_id,
-            exchange_order_id=order.exchange_order_id,
+            exchange_order_id=order.exchange_order_id or str(trade.get("order_id") or "") or None,
             trading_pair=order.trading_pair,
             fee=self._quote_fee(order, Decimal(str(trade.get("fee_amount", 0)))),
             fill_base_amount=amount,
@@ -879,6 +912,12 @@ class CoindcxExchange(ExchangePyBase):
         """
         if order.exchange_order_id is None:
             return []
+        return await self._rest_trade_updates(order, order.exchange_order_id)
+
+    async def _rest_trade_updates(self, order: InFlightOrder, exchange_order_id: str) -> List[TradeUpdate]:
+        """
+        The fills of the order with this CoinDCX order id, from the REST trade history.
+        """
         try:
             symbol = await self.exchange_symbol_associated_to_pair(trading_pair=order.trading_pair)
             trades = await self._api_post(
@@ -890,7 +929,7 @@ class CoindcxExchange(ExchangePyBase):
             self.logger().error(f"Error fetching trades for order: {e}")
             return []
         return [self._trade_update_from_rest(order, trade) for trade in (trades if isinstance(trades, list) else [])
-                if str(trade.get("order_id", "")) == order.exchange_order_id]
+                if str(trade.get("order_id", "")) == exchange_order_id]
 
     async def get_all_account_trades(self, start_time: Optional[int] = None,
                                      end_time: Optional[int] = None,
@@ -1090,8 +1129,9 @@ class CoindcxExchange(ExchangePyBase):
 
     async def get_last_traded_prices(self, trading_pairs: List[str]) -> Dict[str, float]:
         """
-        Each pair's last traded price, from one read of CoinDCX's ticker. A pair the ticker has no price for is left
-        out. (The markets list, which this used to read, has no prices: it gave 0 for every pair.)
+        Each pair's last traded price, from one read of CoinDCX's ticker. A pair the ticker has no price for, or that
+        isn't one of CoinDCX's markets, is left out. (The markets list, which this used to read, has no prices: it gave
+        0 for every pair.)
         """
         tickers = await self.get_all_pairs_prices()
         last_price_for_symbol = {
@@ -1100,8 +1140,8 @@ class CoindcxExchange(ExchangePyBase):
         }
         prices: Dict[str, float] = {}
         for trading_pair in trading_pairs:
-            symbol = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
             try:
+                symbol = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
                 prices[trading_pair] = float(last_price_for_symbol[symbol])
             except (KeyError, TypeError, ValueError):
                 continue

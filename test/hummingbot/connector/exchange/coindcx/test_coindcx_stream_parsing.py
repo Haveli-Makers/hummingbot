@@ -5,7 +5,7 @@ streams instead of REST:
 - order-update times, which the docs give as milliseconds in one place and as ISO text in another;
 - each market's pair code ("I-ETH_INR", "B-BTC_USDT"), which names the order book and trade channels;
 - last prices from the ticker, since the markets list has none;
-- a connected private stream counting as alive, so REST polling stays slow;
+- a connected private stream counting as heard from within the server's heartbeat, so REST polling stays slow;
 - one failed network check not restarting the connector's networking.
 """
 import asyncio
@@ -14,6 +14,8 @@ import time
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+
+from engineio import packet as engineio_packet
 
 from hummingbot.connector.exchange.coindcx import coindcx_constants as CONSTANTS
 from hummingbot.connector.exchange.coindcx.coindcx_api_order_book_data_source import CoinDCXAPIOrderBookDataSource
@@ -176,17 +178,30 @@ class CoindcxStreamFillFeeTests(IsolatedAsyncioWrapperTestCase):
         self.log_records.append(record)
 
     @staticmethod
-    def live_trade_update(trade_id="352917974", quantity="0.0007") -> dict:
-        """A trade-update as CoinDCX sent it live on 28 Nov 2026: no fee."""
-        return {"event": CONSTANTS.TRADE_UPDATE_EVENT_TYPE, "data": json.dumps([{
-            "o": 4125327912, "c": "haveli-B2", "t": trade_id, "s": "ETHINR", "p": "173506.1", "q": quantity,
-            "T": 1795866299000, "m": False}])}
+    def live_trade_update(trade_id="352917974", quantity="0.0007", client_order_id="haveli-B2",
+                          order_id=4125327912, **changes) -> dict:
+        """A trade-update as CoinDCX sent it live on 28 Nov 2026: no fee. A field given as None is left out."""
+        trade = {"o": order_id, "c": client_order_id, "t": trade_id, "s": "ETHINR", "p": "173506.1", "q": quantity,
+                 "T": 1795866299000, "m": False}
+        trade.update(changes)
+        return {"event": CONSTANTS.TRADE_UPDATE_EVENT_TYPE,
+                "data": json.dumps([{key: value for key, value in trade.items() if value is not None}])}
 
     @staticmethod
-    def rest_trade(trade_id=352917974, quantity=0.0007, fee=0.060727135) -> dict:
+    def rest_trade(trade_id=352917974, quantity=0.0007, fee=0.060727135, order_id="4125327912") -> dict:
         """The same fill in the REST trade history, as it came back live: with the fee, in INR."""
-        return {"id": trade_id, "order_id": "4125327912", "side": "buy", "fee_amount": fee, "ecode": "I",
+        return {"id": trade_id, "order_id": order_id, "side": "buy", "fee_amount": fee, "ecode": "I",
                 "quantity": quantity, "price": 173506.1, "symbol": "ETHINR", "timestamp": 1795866299000}
+
+    def market_order_without_its_exchange_id(self):
+        """An order whose create-order response hasn't come back yet, so it has no CoinDCX order id."""
+        self.exchange.start_tracking_order(order_id="haveli-B3", exchange_order_id=None, trading_pair="ETH-INR",
+                                           trade_type=TradeType.BUY, price=Decimal("174000"),
+                                           amount=Decimal("0.0007"), order_type=OrderType.MARKET)
+        return self.exchange.in_flight_orders["haveli-B3"]
+
+    def warnings(self) -> list:
+        return [record.getMessage() for record in self.log_records if record.levelname == "WARNING"]
 
     async def listen(self, *events):
         queue = AsyncMock()
@@ -252,6 +267,62 @@ class CoindcxStreamFillFeeTests(IsolatedAsyncioWrapperTestCase):
 
         self.assertEqual(1, self.exchange._api_post.await_count)
         self.assertEqual(1, len(self.fills.event_log))
+
+    async def test_a_fill_before_the_create_order_response_is_read_from_rest_by_the_fills_order_id(self):
+        order = self.market_order_without_its_exchange_id()
+        self.exchange._api_post = AsyncMock(return_value=[self.rest_trade(order_id="4125327999")])
+
+        await self.listen(self.live_trade_update(client_order_id="haveli-B3", order_id=4125327999))
+
+        fill = order.order_fills["352917974"]
+        self.assertEqual([TokenAmount("INR", Decimal("0.060727135"))], fill.fee.flat_fees)  # not the estimate
+        self.assertEqual("4125327999", fill.exchange_order_id)
+        self.assertEqual(1, self.exchange._api_post.await_count)
+
+    async def test_a_fill_without_any_order_id_waits_for_the_create_order_response(self):
+        order = self.market_order_without_its_exchange_id()
+        self.exchange._api_post = AsyncMock(return_value=[self.rest_trade(order_id="4125327999")])
+        asyncio.get_running_loop().call_later(0.05, order.update_exchange_order_id, "4125327999")
+
+        await self.listen(self.live_trade_update(client_order_id="haveli-B3", order_id=None))
+
+        self.assertEqual([TokenAmount("INR", Decimal("0.060727135"))], order.order_fills["352917974"].fee.flat_fees)
+        self.assertEqual(1, self.exchange._api_post.await_count)
+
+    async def test_with_no_order_id_in_time_the_fill_is_recorded_from_the_stream_without_rest(self):
+        order = self.market_order_without_its_exchange_id()
+        self.exchange._api_post = AsyncMock(return_value=[])
+
+        with patch("hummingbot.core.data_type.in_flight_order.GET_EX_ORDER_ID_TIMEOUT", 0.01):
+            await self.listen(self.live_trade_update(client_order_id="haveli-B3", order_id=None))
+
+        self.assertGreater(order.order_fills["352917974"].fee.percent, 0)  # the estimated fee
+        self.exchange._api_post.assert_not_awaited()
+        self.assertIn("Order haveli-B3 still has no CoinDCX order id, so its fills can't be read from REST yet.",
+                      self.warnings())
+
+    async def test_fills_without_a_trade_id_are_recorded_once_each_from_rest(self):
+        self.exchange._api_post = AsyncMock(return_value=[
+            self.rest_trade(352917974, 0.0003, 0.026), self.rest_trade(352917975, 0.0004, 0.034)])
+
+        # With a fee, and without one: neither can be told apart from the same fill read from REST.
+        await self.listen(self.live_trade_update(trade_id=None, quantity="0.0003", f="0.026"),
+                          self.live_trade_update(trade_id=None, quantity="0.0004"))
+
+        self.assertEqual({"352917974", "352917975"}, set(self.order.order_fills))  # none under ""
+        self.assertEqual(Decimal("0.0007"), self.order.executed_amount_base)
+        self.assertEqual(2, len(self.fills.event_log))
+        self.assertIn("CoinDCX sent a fill of order haveli-B2 without a trade id; taking the order's fills from its "
+                      "trade history instead.", self.warnings())
+
+    async def test_a_fill_without_a_trade_id_is_never_recorded_from_the_stream(self):
+        self.exchange._api_post = AsyncMock(return_value=[])
+
+        await self.listen(self.live_trade_update(trade_id=None))
+
+        self.assertEqual({}, self.order.order_fills)  # the backup poll gets it once REST has it
+        self.assertEqual(3, self.exchange._api_post.await_count)
+        self.assertFalse(any("estimated fee" in warning for warning in self.warnings()))
 
     async def test_the_backup_poll_reads_newest_first_and_takes_every_fill_of_an_order(self):
         self.exchange._last_poll_timestamp = 0
@@ -375,6 +446,11 @@ class CoindcxLastPriceTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual({"ETH-INR": 174012.3, "BTC-USDT": 97001.5}, prices)  # XYZ has no price: left out, not 0
         self.exchange.get_all_pairs_prices.assert_awaited_once()
 
+    async def test_a_pair_that_is_not_a_coindcx_market_is_left_out(self):
+        prices = await self.exchange.get_last_traded_prices(["ETH-INR", "NOPE-INR"])
+
+        self.assertEqual({"ETH-INR": 174012.3}, prices)  # its symbol lookup's KeyError used to end the whole call
+
     async def test_one_pairs_price_raises_when_the_ticker_has_none(self):
         self.assertEqual(174012.3, await self.exchange._get_last_traded_price("ETH-INR"))
         with self.assertRaises(KeyError):
@@ -410,33 +486,84 @@ class CoindcxUserStreamLivenessTests(IsolatedAsyncioWrapperTestCase):
                 raise asyncio.CancelledError
         self.source._sleep = sleep
 
-    async def test_a_ping_on_a_connected_stream_counts_as_hearing_from_it(self):
-        self.source._client = MagicMock(connected=True, emit=AsyncMock())
+    @staticmethod
+    def client(connected=True, ping_interval=25.0, ping_timeout=20.0) -> MagicMock:
+        """A Socket.IO client whose engine.io connection has the server's heartbeat settings, in seconds."""
+        client = MagicMock(connected=connected, emit=AsyncMock())
+        client.eio.ping_interval = ping_interval
+        client.eio.ping_timeout = ping_timeout
+        return client
+
+    async def test_a_ping_it_sends_does_not_count_as_hearing_from_the_stream(self):
+        self.source._client = MagicMock(connected=True, emit=AsyncMock())  # no heartbeat settings
         self.source._time = MagicMock(return_value=1795675620.0)
         self.stop_after_one_wait()
 
         await self.source._ping_task()
 
         self.source._client.emit.assert_awaited_once_with("ping", {"data": "Ping message"})
-        self.assertEqual(1795675620.0, self.source.last_recv_time)
+        self.assertEqual(0.0, self.source.last_recv_time)  # sending works even on a dead connection
 
-    async def test_a_disconnected_stream_does_not(self):
-        self.source._client = MagicMock(connected=False, emit=AsyncMock())
+    def test_a_connected_stream_was_heard_from_within_the_servers_heartbeat(self):
+        self.source._client = self.client(ping_interval=25.0, ping_timeout=20.0)
         self.source._time = MagicMock(return_value=1795675620.0)
-        self.stop_after_one_wait()
 
-        await self.source._ping_task()
+        # engine.io drops a connection that hears nothing for 25 + 20 s, so this one heard the server 45 s ago at most.
+        self.assertEqual(1795675575.0, self.source.last_recv_time)
+        self.source._last_recv_time = 1795675610.0  # a message 10 s ago is later
+        self.assertEqual(1795675610.0, self.source.last_recv_time)
 
-        self.assertEqual(0.0, self.source.last_recv_time)
+    def test_a_dropped_stream_counts_only_its_last_message(self):
+        self.source._client = self.client(connected=False)
+        self.source._time = MagicMock(return_value=1795675620.0)
+        self.source._last_recv_time = 1795675500.0
 
-    def test_rest_polling_stays_slow_while_the_stream_is_heard_from(self):
+        self.assertEqual(1795675500.0, self.source.last_recv_time)
+
+    async def test_a_ping_from_the_server_counts_as_hearing_from_the_stream(self):
+        # The real engine.io client, so an engine.io upgrade without this packet handler fails here.
+        self.source._time = MagicMock(return_value=1795675620.0)
+        client = self.source._build_client(asyncio.Queue())
+        client.eio.state = "connected"  # so that the pong is queued to be sent
+        client.eio.queue = asyncio.Queue()
+
+        await client.eio._receive_packet(engineio_packet.Packet(engineio_packet.PING))
+
+        self.assertEqual(1795675620.0, self.source._last_recv_time)
+        self.assertEqual(engineio_packet.PONG, client.eio.queue.get_nowait().packet_type)  # still answered
+
+    def test_with_coindcx_heartbeat_an_idle_account_polls_slowly_while_the_pings_come(self):
         exchange = CoindcxExchange(coindcx_api_key="", coindcx_api_secret="", trading_pairs=["ETH-INR"])
         stream = exchange._user_stream_tracker.data_source
         now = 1795675620.0
+        stream._time = MagicMock(return_value=now)
+        stream._client = self.client(ping_interval=45.0, ping_timeout=60.0)  # CoinDCX's, live on 8 Dec 2026
 
-        stream._last_recv_time = now - CONSTANTS.WS_HEARTBEAT_TIME_INTERVAL  # the last ping
+        stream._last_recv_time = now - 45  # the server's last ping, on an account with no messages
         self.assertEqual(exchange.LONG_POLL_INTERVAL, exchange._get_poll_interval(now))
-        stream._last_recv_time = now - 90  # nothing for a minute and a half: the stream may be gone
+        stream._last_recv_time = now - 61  # the pings stopped: the connection may be half-open
+        self.assertEqual(exchange.SHORT_POLL_INTERVAL, exchange._get_poll_interval(now))
+
+    def test_an_engineio_client_without_the_packet_handler_is_warned_about_once(self):
+        for _ in range(2):  # two connections
+            self.source._note_server_packets(MagicMock(eio=MagicMock(spec=[])))
+
+        warnings = [record.getMessage() for record in self.log_records if record.levelname == "WARNING"]
+        self.assertEqual(1, len(warnings))
+        self.assertIn("CoinDCX's pings can't count as hearing from the user stream", warnings[0])
+
+    def test_rest_polling_stays_slow_only_while_the_server_is_heard_from(self):
+        exchange = CoindcxExchange(coindcx_api_key="", coindcx_api_secret="", trading_pairs=["ETH-INR"])
+        stream = exchange._user_stream_tracker.data_source
+        now = 1795675620.0
+        stream._time = MagicMock(return_value=now)
+        stream._last_recv_time = now - 600  # an idle account: no message for ten minutes
+
+        stream._client = self.client(ping_interval=25.0, ping_timeout=20.0)
+        self.assertEqual(exchange.LONG_POLL_INTERVAL, exchange._get_poll_interval(now))
+        stream._client = self.client(connected=False)  # dropped: the stream may be gone
+        self.assertEqual(exchange.SHORT_POLL_INTERVAL, exchange._get_poll_interval(now))
+        stream._client = self.client(ping_interval=60.0, ping_timeout=30.0)  # a heartbeat slower than a minute
         self.assertEqual(exchange.SHORT_POLL_INTERVAL, exchange._get_poll_interval(now))
 
     def test_the_account_is_checked_over_rest_every_minute_while_the_stream_is_up(self):

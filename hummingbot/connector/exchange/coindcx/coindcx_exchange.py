@@ -503,16 +503,22 @@ class CoindcxExchange(WalletTransferExecutorMixin, ExchangePyBase):
 
     async def stop_network(self):
         """
-        Stop the network tasks, then close the proxy session if this connector has one.
+        Stop the network tasks, then close the proxy sessions this connector owns.
         """
         await super().stop_network()
         # A proxied factory owns its own aiohttp session. The default factory is a shared singleton and must be left
-        # alone.
-        if self._proxy_url and self._master_web_assistants_factory is not None:
+        # alone. The master-credentials factory is a second one, built only when transfers are used.
+        if self._proxy_url:
             try:
-                await self._master_web_assistants_factory.close()
+                await self._web_assistants_factory.close()
             except Exception:
-                self.logger().debug("Failed closing the CoinDCX master proxy connections factory.", exc_info=True)
+                self.logger().debug("Failed closing the CoinDCX proxy connections factory.", exc_info=True)
+            if self._master_web_assistants_factory is not None:
+                try:
+                    await self._master_web_assistants_factory.close()
+                except Exception:
+                    self.logger().debug("Failed closing the CoinDCX master proxy connections factory.",
+                                        exc_info=True)
 
     async def check_network(self) -> NetworkStatus:
         """

@@ -38,6 +38,19 @@ class ZebpayConfigMap(BaseConnectorConfigMap):
             "prompt_on_new": True,
         },
     )
+    zebpay_proxy_url: SecretStr = Field(
+        default=SecretStr(""),
+        json_schema_extra={
+            "prompt": lambda cm: (
+                "Enter a proxy URL to route Zebpay traffic through an allowlisted IP "
+                "(e.g. http://user:pass@host:3128), or leave blank to use the "
+                "ZEBPAY_PROXY_URL environment variable or connect directly"
+            ),
+            "is_secure": True,
+            "is_connect_key": True,
+            "prompt_on_new": True,
+        },
+    )
     model_config = ConfigDict(title="zebpay")
 
 

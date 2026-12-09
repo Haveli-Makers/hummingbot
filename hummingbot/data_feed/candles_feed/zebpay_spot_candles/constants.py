@@ -28,6 +28,8 @@ MAX_RESULTS_PER_CANDLESTICK_REST_REQUEST = 1000
 
 POLL_INTERVAL = 5.0
 
+CONNECTION_RETRIES = 2
+
 RATE_LIMITS = [
     RateLimit(limit_id="PUBLIC", limit=1200, time_interval=60),
     RateLimit(

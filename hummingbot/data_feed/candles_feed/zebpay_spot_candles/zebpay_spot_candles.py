@@ -1,8 +1,11 @@
 import asyncio
 import logging
 import time
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+import aiohttp
+
+from hummingbot.connector.exchange.zebpay import zebpay_web_utils as exchange_web_utils
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.utils.async_utils import safe_ensure_future
@@ -23,6 +26,36 @@ class ZebpayUserAgentRESTPreProcessor(RESTPreProcessorBase):
         request.headers = headers
         return request
 
+_PROXIED_CONNECTIONS: Dict[Tuple[asyncio.AbstractEventLoop, str], Any] = {}
+
+
+class _ZebpayProxyConnections:
+    """
+    REST connections for the Zebpay candles feeds.
+    """
+
+    @staticmethod
+    def _factory():
+        proxy_url = exchange_web_utils.resolve_proxy_url()
+        if not proxy_url:
+            return exchange_web_utils._build_connections_factory(None)
+        loop = asyncio.get_running_loop()
+        for key in [key for key in _PROXIED_CONNECTIONS if key[0].is_closed()]:
+            del _PROXIED_CONNECTIONS[key]
+        key = (loop, proxy_url)
+        if key not in _PROXIED_CONNECTIONS:
+            _PROXIED_CONNECTIONS[key] = exchange_web_utils._build_connections_factory(proxy_url)
+        return _PROXIED_CONNECTIONS[key]
+
+    async def get_rest_connection(self):
+        return await self._factory().get_rest_connection()
+
+    async def get_ws_connection(self):
+        return await self._factory().get_ws_connection()
+
+    async def close(self):
+        pass
+
 
 class ZebpaySpotCandles(CandlesBase):
     _logger: Optional[HummingbotLogger] = None
@@ -37,6 +70,7 @@ class ZebpaySpotCandles(CandlesBase):
         super().__init__(trading_pair, interval, max_records)
         self._api_factory = WebAssistantsFactory(
             throttler=AsyncThrottler(rate_limits=self.rate_limits),
+            connections_factory=_ZebpayProxyConnections(),
             rest_pre_processors=[ZebpayUserAgentRESTPreProcessor()],
         )
         self._polling_task: Optional[asyncio.Task] = None
@@ -115,6 +149,19 @@ class ZebpaySpotCandles(CandlesBase):
 
     def get_exchange_trading_pair(self, trading_pair: str) -> str:
         return trading_pair.upper()
+
+    async def fetch_candles(self,
+                            start_time: Optional[int] = None,
+                            end_time: Optional[int] = None,
+                            limit: Optional[int] = None):
+        for attempt in range(CONSTANTS.CONNECTION_RETRIES + 1):
+            try:
+                return await super().fetch_candles(start_time=start_time, end_time=end_time, limit=limit)
+            except (aiohttp.ClientConnectionError, asyncio.TimeoutError, OSError) as e:
+                if attempt == CONSTANTS.CONNECTION_RETRIES:
+                    raise
+                self.logger().warning(f"Zebpay kline request failed ({type(e).__name__}: {e}); retrying.")
+                await self._sleep(1.0 * (attempt + 1))
 
     async def fill_historical_candles(self):
         if self._historical_fill_in_progress:

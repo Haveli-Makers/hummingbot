@@ -709,25 +709,22 @@ class WazirxExchange(ExchangePyBase):
         When ``trading_pairs`` is empty, all open orders across every symbol are fetched in a
         single request (WazirX returns all symbols when no ``symbol`` is passed). Otherwise one
         request is made per trading pair.
+
+        Raises if any request fails, so an empty list always means there are no open orders.
         """
         open_orders: List[Dict[str, Any]] = []
 
         async def _fetch(params, default_pair):
-            label = params.get("symbol", "all symbols")
-            try:
-                resp = await self._wazirx_request(
-                    method="GET",
-                    path=CONSTANTS.OPEN_ORDERS_PATH_URL,
-                    params=params,
-                    is_auth_required=True,
-                )
-            except Exception as e:
-                self.logger().error(f"Error fetching open orders for {label}: {e}")
-                return
-            orders = resp if isinstance(resp, list) else (resp or {}).get("orders", [])
+            resp = await self._wazirx_request(
+                method="GET",
+                path=CONSTANTS.OPEN_ORDERS_PATH_URL,
+                params=params,
+                is_auth_required=True,
+            )
+            orders = resp.get("orders") if isinstance(resp, dict) else resp
+            if not isinstance(orders, list):
+                raise IOError(f"Unexpected WazirX open orders response: {resp}")
             for order in orders:
-                if not isinstance(order, dict):
-                    continue
                 trading_pair = default_pair
                 if trading_pair is None:
                     raw_symbol = str(order.get("symbol", "")).lower()

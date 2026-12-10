@@ -694,15 +694,19 @@ class AjaibExchange(ExchangePyBase):
     supports_all_open_orders_without_pair = True
 
     OPEN_ORDER_STATUSES = frozenset({"NEW", "OPEN", "PARTIALLY_FILLED"})
+    ALL_ORDERS_PAGE_SIZE = 1000  # the API's maximum
 
     async def get_all_open_orders(self, trading_pairs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         """
         Fetches every open order on the exchange for this account, including orders placed
         outside Hummingbot (e.g. in the Ajaib app).
 
-        When ``trading_pairs`` is given, the per-symbol open-orders endpoint is used. When it is
-        empty, ``/v1/order/all`` is queried without a symbol and filtered to open statuses, so all
-        open orders are returned without needing a trading pair.
+        When ``trading_pairs`` is given, the per-symbol open-orders endpoint is used. That endpoint
+        rejects requests without a symbol, so when ``trading_pairs`` is empty the order history
+        (``/v1/order/all``, where symbol is optional) is paged back to its start and filtered to
+        open statuses.
+
+        Raises if any request fails, so an empty list always means there are no open orders.
         """
         open_orders: List[Dict[str, Any]] = []
 
@@ -722,33 +726,19 @@ class AjaibExchange(ExchangePyBase):
 
         if trading_pairs:
             for trading_pair in trading_pairs:
-                try:
-                    symbol = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
-                    response = await self._api_get(
-                        path_url=CONSTANTS.OPEN_ORDERS_PATH_URL,
-                        params={"symbol": symbol},
-                        is_auth_required=True,
-                    )
-                    for order in response if isinstance(response, list) else []:
-                        if isinstance(order, dict):
-                            _append(order, trading_pair)
-                except Exception as e:
-                    self.logger().error(f"Error fetching open orders for {trading_pair}: {e}")
+                symbol = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
+                response = await self._api_get(
+                    path_url=CONSTANTS.OPEN_ORDERS_PATH_URL,
+                    params={"symbol": symbol},
+                    is_auth_required=True,
+                )
+                if not isinstance(response, list):
+                    raise IOError(f"Unexpected Ajaib open orders response for {trading_pair}: {response}")
+                for order in response:
+                    _append(order, trading_pair)
             return open_orders
 
-        try:
-            response = await self._api_get(
-                path_url=CONSTANTS.ALL_ORDERS_PATH_URL,
-                params={"limit": 1000},
-                is_auth_required=True,
-            )
-        except Exception as e:
-            self.logger().error(f"Error fetching all open orders: {e}")
-            return open_orders
-
-        for order in response if isinstance(response, list) else []:
-            if not isinstance(order, dict):
-                continue
+        for order in await self._fetch_order_history():
             if str(order.get("status", "")).upper() not in self.OPEN_ORDER_STATUSES:
                 continue
             raw_symbol = str(order.get("symbol", ""))
@@ -758,6 +748,34 @@ class AjaibExchange(ExchangePyBase):
                 trading_pair = raw_symbol
             _append(order, trading_pair)
         return open_orders
+
+    async def _fetch_order_history(self) -> List[Dict[str, Any]]:
+        """
+        Reads the whole order history of the account. The endpoint has no page parameter, so each
+        page ends at the oldest order time of the previous one, and orders repeated at the boundary
+        are dropped by id.
+        """
+        orders: Dict[str, Dict[str, Any]] = {}
+        end_time: Optional[int] = None
+        while True:
+            params: Dict[str, Any] = {"limit": self.ALL_ORDERS_PAGE_SIZE}
+            if end_time is not None:
+                params["endTime"] = end_time
+            page = await self._api_get(
+                path_url=CONSTANTS.ALL_ORDERS_PATH_URL,
+                params=params,
+                is_auth_required=True,
+            )
+            if not isinstance(page, list):
+                raise IOError(f"Unexpected Ajaib order history response: {page}")
+            known = len(orders)
+            for order in page:
+                orders.setdefault(str(order["orderId"]), order)
+            if len(page) < self.ALL_ORDERS_PAGE_SIZE:
+                return list(orders.values())
+            if len(orders) == known:
+                raise IOError("Ajaib order history can't be paged further; open orders may be missing.")
+            end_time = min(int(order["time"]) for order in page)
 
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
         symbol = await self.exchange_symbol_associated_to_pair(trading_pair=tracked_order.trading_pair)

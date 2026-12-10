@@ -701,11 +701,15 @@ class CsxExchange(ExchangePyBase):
 
     async def get_all_open_orders(self, trading_pairs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         """
-        Fetches every open order on the exchange for this account, including orders placed
-        outside Hummingbot (e.g. on the CSX website).
+        Fetches every open LIMIT order on the exchange for this account, including orders placed
+        outside Hummingbot (e.g. on the CSX website). Other order types are left out: CSX requires
+        the ``type`` filter, so one request can't return them all, and the only other type known
+        is MARKET, which doesn't stay open.
 
-        When ``trading_pairs`` is empty, all open orders are returned; otherwise the result is
-        narrowed to the requested pairs.
+        When ``trading_pairs`` is empty, the orders of all pairs are returned; otherwise the result
+        is narrowed to the requested pairs.
+
+        Raises if any request fails, so an empty list always means there are no open limit orders.
         """
         wanted: Dict[str, str] = {}
         for trading_pair in trading_pairs or []:
@@ -716,43 +720,57 @@ class CsxExchange(ExchangePyBase):
             wanted[str(instrument).upper()] = trading_pair
 
         open_orders: List[Dict[str, Any]] = []
-        try:
-            response = await self._api_get(
-                path_url=CONSTANTS.ME_ORDERS_PATH_URL,
-                params={"onlyOpen": "true", "type": CONSTANTS.ORDER_TYPE_LIMIT},
-                is_auth_required=True,
-            )
-            orders = unwrap_data(response) if isinstance(response, dict) else response
-            if isinstance(orders, dict):
-                orders = orders.get("items", orders.get("orders", []))
-            for order in orders if isinstance(orders, list) else []:
-                if not isinstance(order, dict):
-                    continue
-                instrument = str(order.get("instrument") or order.get("symbol") or "").upper()
-                if wanted and instrument not in wanted:
-                    continue
-                trading_pair = wanted.get(instrument)
-                if trading_pair is None:
-                    try:
-                        trading_pair = await self.trading_pair_associated_to_exchange_symbol(symbol=instrument)
-                    except KeyError:
-                        trading_pair = instrument.replace("/", "-")
-                open_orders.append({
-                    "exchange_order_id": str(order.get("orderId") or order.get("order_id") or ""),
-                    "client_order_id": order.get("clientOrderId") or order.get("client_order_id") or None,
-                    "trading_pair": trading_pair,
-                    "trade_type": str(order.get("side", "")).upper(),
-                    "order_type": str(order.get("type", "LIMIT")).upper(),
-                    "price": float(order.get("limitPrice") or order.get("price") or 0),
-                    "amount": float(order.get("quantity") or 0),
-                    "filled_amount": float(order.get("filledQuantity") or 0),
-                    "status": str(order.get("status", "OPEN")).upper(),
-                    "created_at": order.get("createdAt") or order.get("created_at"),
-                })
-        except Exception as exc:
-            self.logger().error(f"Error fetching open orders: {exc}")
+        for order in await self._fetch_open_limit_orders():
+            instrument = str(order.get("instrument") or order.get("symbol") or "").upper()
+            if wanted and instrument not in wanted:
+                continue
+            trading_pair = wanted.get(instrument)
+            if trading_pair is None:
+                try:
+                    trading_pair = await self.trading_pair_associated_to_exchange_symbol(symbol=instrument)
+                except KeyError:
+                    trading_pair = instrument.replace("/", "-")
+            open_orders.append({
+                "exchange_order_id": str(order.get("orderId") or order.get("order_id") or ""),
+                "client_order_id": order.get("clientOrderId") or order.get("client_order_id") or None,
+                "trading_pair": trading_pair,
+                "trade_type": str(order.get("side", "")).upper(),
+                "order_type": str(order.get("type", "LIMIT")).upper(),
+                "price": float(order.get("limitPrice") or order.get("price") or 0),
+                "amount": float(order.get("quantity") or 0),
+                "filled_amount": float(order.get("filledQuantity") or 0),
+                "status": str(order.get("status", "OPEN")).upper(),
+                "created_at": order.get("createdAt") or order.get("created_at"),
+            })
 
         return open_orders
+
+    async def _fetch_open_limit_orders(self) -> List[Dict[str, Any]]:
+        """
+        Reads every page of the account's open limit orders. Uses v2 of the endpoint: v1 has no
+        way to ask for the next page. Orders that repeat across pages are dropped by id.
+        """
+        orders: Dict[str, Dict[str, Any]] = {}
+        cursor: Optional[str] = None
+        while True:
+            params: Dict[str, Any] = {"onlyOpen": "true", "type": CONSTANTS.ORDER_TYPE_LIMIT}
+            if cursor is not None:
+                params["cursor"] = cursor
+            response = await self._api_get(
+                path_url=CONSTANTS.ME_ORDERS_V2_PATH_URL,
+                params=params,
+                is_auth_required=True,
+            )
+            if isinstance(response, dict) and "data" not in response:
+                raise IOError(f"Unexpected CSX open orders response: {response}")
+            data = unwrap_data(response)
+            page = (data.get("orders") if isinstance(data, dict) else data) or []
+            known = len(orders)
+            for order in page:
+                orders.setdefault(str(order.get("orderId") or order.get("order_id")), order)
+            cursor = str(data.get("cursor") or "") if isinstance(data, dict) else ""
+            if not cursor or len(orders) == known:
+                return list(orders.values())
 
     # ── Balance ────────────────────────────────────────────────────────────────
 

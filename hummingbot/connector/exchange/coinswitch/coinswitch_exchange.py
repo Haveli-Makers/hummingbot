@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from bidict import bidict
 
@@ -655,6 +655,171 @@ class CoinswitchExchange(ExchangePyBase):
                 self.logger().error(f"Error fetching trade updates for order {order.exchange_order_id}: {e}")
 
         return trade_updates
+
+    ORDERS_PAGE_SIZE = 500  
+
+    async def get_all_account_trades(self, start_time: Optional[int] = None,
+                                     end_time: Optional[int] = None,
+                                     limit: int = 100,
+                                     trading_pairs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """
+        Fetches the fills of this account's latest ``limit`` filled orders (including partly
+        filled, then cancelled ones) from CoinSwitch's account-wide closed-orders endpoint. Orders
+        closed without a fill don't count towards ``limit``.
+
+        An order that lists its ``trades`` gives one entry per trade, with the trade's id and fee.
+        CoinSwitch documents neither: an order without them gives a single entry, with the order id
+        as its trade id and the average price. ``fee`` is then None, which means unknown, not zero.
+
+        CoinSwitch only serves the latest 500 closed orders. Returns an empty list on an error,
+        rather than only the newest part of the history.
+        """
+        trades: List[Dict[str, Any]] = []
+        filled_orders = 0
+        try:
+            async for order_data in self._iter_orders(open_orders=False, from_time=start_time, to_time=end_time):
+                try:
+                    executed_qty = float(order_data.get("executed_qty") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if executed_qty <= 0:
+                    continue  # cancelled without any fill
+
+                symbol = str(order_data.get("symbol", ""))
+                try:
+                    trading_pair = await self.trading_pair_associated_to_exchange_symbol(symbol=symbol)
+                except KeyError:
+                    trading_pair = symbol.replace("/", "-")
+
+                order_entry = {
+                    "order_id": order_data.get("order_id"),
+                    "trade_id": order_data.get("order_id"),
+                    "trading_pair": trading_pair,
+                    "side": str(order_data.get("side", "")).upper(),
+                    "price": order_data.get("average_price") or order_data.get("price"),
+                    "quantity": executed_qty,
+                    "fee": order_data.get("fee"),
+                    "fee_asset": order_data.get("fee_asset"),
+                    "status": order_data.get("status", "EXECUTED"),
+                    "timestamp": order_data.get("updated_time") or order_data.get("created_time"),
+                    "exchange": order_data.get("exchange"),
+                }
+                fills = [trade for trade in order_data.get("trades") or [] if isinstance(trade, dict)]
+                if not fills:
+                    trades.append(order_entry)
+                for index, fill in enumerate(fills):
+                    trades.append({
+                        **order_entry,
+                        "trade_id": fill.get("trade_id") or f"{order_entry['order_id']}-{index}",
+                        "price": fill.get("price") or order_entry["price"],
+                        "quantity": float(fill.get("qty") or 0),
+                        "fee": fill.get("fee"),
+                        "fee_asset": fill.get("fee_asset"),
+                        "timestamp": fill.get("time") or order_entry["timestamp"],
+                    })
+
+                filled_orders += 1
+                if filled_orders >= limit:
+                    break
+        except Exception as e:
+            self.logger().error(f"Error fetching account-wide trade history: {e}")
+            return []
+
+        return trades
+
+    async def _iter_orders(self,
+                           open_orders: bool,
+                           from_time: Optional[int] = None,
+                           to_time: Optional[int] = None,
+                           extra_params: Optional[Dict[str, Any]] = None) -> AsyncIterator[Dict[str, Any]]:
+        """
+        Yields the account's orders, a page at a time. The endpoint has no page parameter, so each
+        page ends at the oldest creation time of the previous one, and orders repeated at the
+        boundary are dropped by id.
+        """
+        seen = set()
+        while True:
+            params: Dict[str, Any] = {
+                "count": self.ORDERS_PAGE_SIZE,
+                "open": "true" if open_orders else "false",
+                **(extra_params or {}),
+            }
+            if from_time is not None:
+                params["from_time"] = from_time
+            if to_time is not None:
+                params["to_time"] = to_time
+            response = await self._api_get(
+                path_url=CONSTANTS.OPEN_ORDERS_PATH_URL if open_orders else CONSTANTS.CLOSED_ORDERS_PATH_URL,
+                params=params,
+                is_auth_required=True,
+            )
+            if not isinstance(response, dict) or "data" not in response:
+                raise IOError(f"Unexpected CoinSwitch orders response: {response}")
+            data = response["data"]
+            page = (data.get("orders") if isinstance(data, dict) else data) or []
+
+            known = len(seen)
+            for order in page:
+                order_id = str(order["order_id"])
+                if order_id not in seen:
+                    seen.add(order_id)
+                    yield order
+
+            if len(page) < self.ORDERS_PAGE_SIZE:
+                return
+            if len(seen) == known:
+                raise IOError("CoinSwitch orders can't be paged further; some may be missing.")
+            to_time = min(int(order["created_time"]) for order in page)
+
+    supports_all_open_orders_without_pair = True
+
+    async def get_all_open_orders(self, trading_pairs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """
+        Fetches every open limit order on the exchange for this account, including orders placed
+        outside Hummingbot (e.g. on the CoinSwitch website). CoinSwitch filters on the order type,
+        LIMIT by default, so other types are left out.
+
+        When ``trading_pairs`` is empty, all open orders are returned; otherwise the result is
+        narrowed to the requested pairs via the ``symbols`` filter.
+
+        Raises if any request fails, so an empty list always means there are no open orders.
+        """
+        extra_params: Dict[str, Any] = {"exchanges": self._exchange}
+        wanted_symbols = {}
+        for trading_pair in trading_pairs or []:
+            try:
+                symbol = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
+            except KeyError:
+                symbol = trading_pair.replace("-", "/")
+            wanted_symbols[symbol.upper()] = trading_pair
+        if wanted_symbols:
+            extra_params["symbols"] = ",".join(wanted_symbols)
+
+        open_orders: List[Dict[str, Any]] = []
+        async for order in self._iter_orders(open_orders=True, extra_params=extra_params):
+            symbol = str(order.get("symbol", "")).upper()
+            if wanted_symbols and symbol not in wanted_symbols:
+                continue
+            trading_pair = wanted_symbols.get(symbol)
+            if trading_pair is None:
+                try:
+                    trading_pair = await self.trading_pair_associated_to_exchange_symbol(symbol=symbol)
+                except KeyError:
+                    trading_pair = symbol.replace("/", "-")
+            open_orders.append({
+                "exchange_order_id": str(order.get("order_id", "")),
+                "client_order_id": order.get("client_order_id") or None,
+                "trading_pair": trading_pair,
+                "trade_type": str(order.get("side", "")).upper(),
+                "order_type": str(order.get("type", "limit")).upper(),
+                "price": float(order.get("price") or 0),
+                "amount": float(order.get("orig_qty") or 0),
+                "filled_amount": float(order.get("executed_qty") or 0),
+                "status": str(order.get("status", "OPEN")).upper(),
+                "created_at": order.get("created_time"),
+            })
+
+        return open_orders
 
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
         """

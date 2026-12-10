@@ -543,7 +543,8 @@ class ZebpayExchange(ExchangePyBase):
                                      trading_pairs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         """
         Fetches this account's filled/partially-filled orders from Zebpay's
-        account-wide orders list endpoint (``ORDERS_PATH_URL``).
+        orders list endpoint (``ORDERS_PATH_URL``), one call per trading pair
+        (by default the connector's own): Zebpay requires a symbol.
         """
         params: Dict[str, Any] = {"limit": limit}
         if start_time is not None:
@@ -551,22 +552,25 @@ class ZebpayExchange(ExchangePyBase):
         if end_time is not None:
             params["endTime"] = end_time
 
-        try:
-            result = await self._api_get(
-                path_url=CONSTANTS.ORDERS_PATH_URL,
-                params=params,
-                is_auth_required=True,
-            )
-            raise_for_status(result)
-            data = unwrap_data(result)
-            orders = data if isinstance(data, list) else (data.get("orders", []) if isinstance(data, dict) else [])
-            return [
-                o for o in orders
-                if isinstance(o, dict) and str(o.get("status", "")).upper() in ("FILLED", "PARTIALLY_FILLED")
-            ]
-        except Exception as exc:
-            self.logger().error(f"Error fetching account-wide order history: {exc}")
-            return []
+        filled: List[Dict[str, Any]] = []
+        for trading_pair in trading_pairs or self._trading_pairs:
+            try:
+                symbol = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
+                result = await self._api_get(
+                    path_url=CONSTANTS.ORDERS_PATH_URL,
+                    params={**params, "symbol": symbol},
+                    is_auth_required=True,
+                )
+                raise_for_status(result)
+                data = unwrap_data(result)
+                orders = data if isinstance(data, list) else (data.get("orders", []) if isinstance(data, dict) else [])
+                filled.extend(
+                    o for o in orders
+                    if isinstance(o, dict) and str(o.get("status", "")).upper() in ("FILLED", "PARTIALLY_FILLED")
+                )
+            except Exception as exc:
+                self.logger().error(f"Error fetching the {trading_pair} order history: {exc}")
+        return filled
 
     supports_all_open_orders_without_pair = False
 

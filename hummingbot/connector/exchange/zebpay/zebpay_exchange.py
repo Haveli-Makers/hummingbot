@@ -536,6 +536,82 @@ class ZebpayExchange(ExchangePyBase):
             )
         return trade_updates
 
+    async def get_all_account_trades(self, start_time: Optional[int] = None,
+                                     end_time: Optional[int] = None,
+                                     limit: int = 100,
+                                     trading_pairs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """
+        Fetches this account's filled/partially-filled orders from Zebpay's
+        account-wide orders list endpoint (``ORDERS_PATH_URL``).
+        """
+        params: Dict[str, Any] = {"limit": limit}
+        if start_time is not None:
+            params["startTime"] = start_time
+        if end_time is not None:
+            params["endTime"] = end_time
+
+        try:
+            result = await self._api_get(
+                path_url=CONSTANTS.ORDERS_PATH_URL,
+                params=params,
+                is_auth_required=True,
+            )
+            raise_for_status(result)
+            data = unwrap_data(result)
+            orders = data if isinstance(data, list) else (data.get("orders", []) if isinstance(data, dict) else [])
+            return [
+                o for o in orders
+                if isinstance(o, dict) and str(o.get("status", "")).upper() in ("FILLED", "PARTIALLY_FILLED")
+            ]
+        except Exception as exc:
+            self.logger().error(f"Error fetching account-wide order history: {exc}")
+            return []
+
+    supports_all_open_orders_without_pair = False
+
+    async def get_all_open_orders(self, trading_pairs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """
+        Fetches the open orders of the given trading pairs, including orders placed outside
+        Hummingbot (e.g. on the Zebpay website). Zebpay requires a symbol, so ``trading_pairs``
+        can't be empty.
+
+        Raises if any request fails, so an empty list always means there are no open orders.
+        """
+        if not trading_pairs:
+            raise ValueError("Zebpay can't list open orders without trading pairs.")
+
+        open_orders: List[Dict[str, Any]] = []
+        for trading_pair in trading_pairs:
+            try:
+                symbol = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
+            except KeyError:
+                symbol = trading_pair
+            result = await self._api_get(
+                path_url=CONSTANTS.ORDERS_PATH_URL,
+                params={"symbol": symbol, "status": CONSTANTS.ORDER_STATUS_ACTIVE},
+                is_auth_required=True,
+            )
+            raise_for_status(result)
+            data = unwrap_data(result)
+            if isinstance(data, dict):
+                data = data.get("items", data.get("orders", []))
+            for order in data if isinstance(data, list) else []:
+                if not isinstance(order, dict):
+                    continue
+                open_orders.append({
+                    "exchange_order_id": str(order.get("orderId") or order.get("id") or ""),
+                    "client_order_id": order.get("clientOrderId") or order.get("client_order_id") or None,
+                    "trading_pair": trading_pair,
+                    "trade_type": str(order.get("side", "")).upper(),
+                    "order_type": str(order.get("type", "limit")).upper(),
+                    "price": float(order.get("price") or 0),
+                    "amount": float(order.get("amount") or order.get("quantity") or 0),
+                    "filled_amount": float(order.get("filled") or 0),
+                    "status": str(order.get("status", "ACTIVE")).upper(),
+                    "created_at": order.get("createdAt") or order.get("timestamp"),
+                })
+        return open_orders
+
     # ── Balance ────────────────────────────────────────────────────────────────
 
     async def _update_balances(self) -> None:

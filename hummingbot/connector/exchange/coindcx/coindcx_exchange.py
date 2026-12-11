@@ -1000,6 +1000,60 @@ class CoindcxExchange(ExchangePyBase):
             except ValueError:
                 return 0
         return int(number if number > 1e11 else number * 1000)
+    supports_all_open_orders_without_pair = False
+
+    ACTIVE_ORDERS_PAGE_SIZE = 200  # the API's maximum
+
+    async def get_all_open_orders(self, trading_pairs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """
+        Fetches every open order of the given trading pairs, including orders placed outside
+        Hummingbot (e.g. on the CoinDCX website). CoinDCX requires a market, so ``trading_pairs``
+        can't be empty.
+
+        Raises if any request fails, so an empty list always means there are no open orders.
+        """
+        if not trading_pairs:
+            raise ValueError("CoinDCX can't list open orders without trading pairs.")
+
+        open_orders: List[Dict[str, Any]] = []
+        for trading_pair in trading_pairs:
+            symbol = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
+            for order in await self._fetch_active_orders(symbol):
+                total = float(order.get("total_quantity") or 0)
+                remaining = float(order.get("remaining_quantity", total) or 0)
+                open_orders.append({
+                    "exchange_order_id": str(order.get("id", "")),
+                    "client_order_id": order.get("client_order_id") or None,
+                    "trading_pair": trading_pair,
+                    "trade_type": str(order.get("side", "")).upper(),
+                    "order_type": str(order.get("order_type", "")).replace("_order", "").upper(),
+                    "price": float(order.get("price_per_unit") or 0),
+                    "amount": total,
+                    "filled_amount": max(total - remaining, 0.0),
+                    "status": str(order.get("status", "open")).upper(),
+                    "created_at": order.get("created_at"),
+                })
+        return open_orders
+
+    async def _fetch_active_orders(self, symbol: str) -> List[Dict[str, Any]]:
+        """Reads every page of a market's active orders, dropping orders that repeat across pages."""
+        orders: Dict[str, Dict[str, Any]] = {}
+        page_number = 1
+        while True:
+            response = await self._api_post(
+                path_url=CONSTANTS.ACTIVE_ORDERS_PATH_URL,
+                data={"market": symbol, "page": page_number, "size": self.ACTIVE_ORDERS_PAGE_SIZE},
+                is_auth_required=True,
+            )
+            page = response.get("orders") if isinstance(response, dict) else response
+            if not isinstance(page, list):
+                raise IOError(f"Unexpected CoinDCX active orders response for {symbol}: {response}")
+            known = len(orders)
+            for order in page:
+                orders.setdefault(str(order["id"]), order)
+            if len(page) < self.ACTIVE_ORDERS_PAGE_SIZE or len(orders) == known:
+                return list(orders.values())
+            page_number += 1
 
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
         """

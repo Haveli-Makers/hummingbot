@@ -31,6 +31,7 @@ CREATE_ORDER_PATH_URL = "/api/v2/orders/"
 # Base path used as rate-limit ID for per-order GET/DELETE (id appended at runtime)
 ORDER_BY_ID_PATH_URL = "/api/v1/orders"
 ME_ORDERS_PATH_URL = "/api/v1/me/orders/"
+ME_ORDERS_V2_PATH_URL = "/api/v2/me/orders/"   # v1 plus cursor paging
 BALANCE_V2_PATH_URL = "/api/v2/me/balance/"
 
 # External transfers (crypto leaves / enters the exchange). Signed with the account's OWN creds.
@@ -129,6 +130,9 @@ RATE_LIMITS = [
               linked_limits=[LinkedLimitWeightPair(REQUEST_WEIGHT, 2),
                              LinkedLimitWeightPair(RAW_REQUESTS, 1)]),
     RateLimit(limit_id=ME_ORDERS_PATH_URL, limit=MAX_REQUEST, time_interval=ONE_MINUTE,
+              linked_limits=[LinkedLimitWeightPair(REQUEST_WEIGHT, 5),
+                             LinkedLimitWeightPair(RAW_REQUESTS, 1)]),
+    RateLimit(limit_id=ME_ORDERS_V2_PATH_URL, limit=MAX_REQUEST, time_interval=ONE_MINUTE,
               linked_limits=[LinkedLimitWeightPair(REQUEST_WEIGHT, 5),
                              LinkedLimitWeightPair(RAW_REQUESTS, 1)]),
     RateLimit(limit_id=BALANCE_V2_PATH_URL, limit=MAX_REQUEST, time_interval=ONE_MINUTE,

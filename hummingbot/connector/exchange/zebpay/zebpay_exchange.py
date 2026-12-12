@@ -60,7 +60,6 @@ class ZebpayExchange(ExchangePyBase):
         self.secret_key = zebpay_api_secret
         self._domain = domain
         self._proxy_url = web_utils.resolve_proxy_url(zebpay_proxy_url or "") or ""
-        web_utils.set_connector_proxy_url(self._proxy_url)
         self._trading_required = trading_required
         self._trading_pairs = trading_pairs
         self._last_trades_poll_timestamp = 1.0
@@ -150,7 +149,7 @@ class ZebpayExchange(ExchangePyBase):
             try:
                 await self._web_assistants_factory.close()
             except Exception:
-                self.logger().debug("Error closing the Zebpay proxy connections factory.", exc_info=True)
+                self.logger().warning("Error closing the Zebpay proxy connections factory.", exc_info=True)
 
     def _create_order_book_data_source(self) -> OrderBookTrackerDataSource:
         return ZebpayAPIOrderBookDataSource(

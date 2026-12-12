@@ -1,3 +1,4 @@
+import os
 import time as _time
 from typing import Callable, Optional
 
@@ -26,6 +27,29 @@ class ZebpayUserAgentRESTPreProcessor(RESTPreProcessorBase):
         return request
 
 
+def resolve_proxy_url(explicit: Optional[str] = "") -> Optional[str]:
+    """
+    The proxy URL Zebpay traffic should use, or None to connect directly.
+    """
+    if explicit:
+        return explicit
+    env_proxy = os.environ.get(CONSTANTS.PROXY_URL_ENV_VAR, "").strip()
+    return env_proxy or None
+
+
+def _build_connections_factory(proxy_url: Optional[str]):
+    """
+    A ProxyConnectionsFactory when a proxy URL is set, otherwise the shared default
+    factory. The proxy import is lazy so a direct setup never loads aiohttp_socks.
+    """
+    if proxy_url:
+        from hummingbot.core.web_assistant.connections.proxy_connections_factory import ProxyConnectionsFactory
+        return ProxyConnectionsFactory(proxy_url=proxy_url)
+
+    from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
+    return ConnectionsFactory()
+
+
 def public_rest_url(path_url: str, domain: str = CONSTANTS.DEFAULT_DOMAIN) -> str:
     return f"{CONSTANTS.REST_URL}{path_url}"
 
@@ -40,7 +64,9 @@ def build_api_factory(
         domain: str = CONSTANTS.DEFAULT_DOMAIN,
         time_provider: Optional[Callable] = None,
         auth: Optional[AuthBase] = None,
+        proxy_url: Optional[str] = None,
 ) -> WebAssistantsFactory:
+    """With a proxy URL, every REST request goes through that proxy."""
     throttler = throttler or create_throttler()
     time_synchronizer = time_synchronizer or TimeSynchronizer()
 
@@ -54,6 +80,7 @@ def build_api_factory(
     return WebAssistantsFactory(
         throttler=throttler,
         auth=auth,
+        connections_factory=_build_connections_factory(proxy_url),
         rest_pre_processors=[
             ZebpayUserAgentRESTPreProcessor(),
             TimeSynchronizerRESTPreProcessor(
@@ -67,6 +94,7 @@ def build_api_factory(
 def build_api_factory_without_time_synchronizer_pre_processor(throttler: AsyncThrottler) -> WebAssistantsFactory:
     return WebAssistantsFactory(
         throttler=throttler,
+        connections_factory=_build_connections_factory(resolve_proxy_url()),
         rest_pre_processors=[ZebpayUserAgentRESTPreProcessor()],
     )
 

@@ -1,8 +1,12 @@
 import asyncio
 import logging
+import random
 import time
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
+import aiohttp
+
+from hummingbot.connector.exchange.zebpay import zebpay_web_utils as exchange_web_utils
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
 from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.utils.async_utils import safe_ensure_future
@@ -24,6 +28,108 @@ class ZebpayUserAgentRESTPreProcessor(RESTPreProcessorBase):
         return request
 
 
+def _retryable_errors() -> Tuple[type, ...]:
+    """
+    Errors worth retrying a kline request on: any aiohttp client error (connection,
+    payload, disconnect, ...), timeouts, OS-level socket errors (which also cover
+    RESTAssistant's IOError on a non-2xx status) and every python_socks proxy error.
+    python_socks' ProxyConnectionError/ProxyTimeoutError are OSErrors, but its plain
+    ProxyError (e.g. proxy refused or auth failed mid-session) is not.
+    """
+    errors: Tuple[type, ...] = (aiohttp.ClientError, asyncio.TimeoutError, OSError)
+    try:
+        from python_socks import ProxyError
+    except ImportError: 
+        return errors
+    return errors + (ProxyError,)
+
+
+_RETRYABLE_ERRORS = _retryable_errors()
+
+_PROXIED_CONNECTIONS: Dict[Tuple[asyncio.AbstractEventLoop, str], Any] = {}
+_PROXIED_USERS: Dict[Tuple[asyncio.AbstractEventLoop, str], Set["_ZebpayProxyConnections"]] = {}
+
+
+def _discard_on_dead_loop(factory: Any) -> None:
+    """
+    Release the sessions of a factory whose event loop is already closed.
+    """
+    for attr in ("_shared_client", "_ws_independent_session"):
+        session = getattr(factory, attr, None)
+        if session is None or session.closed:
+            continue
+        connector = session.connector
+        session.detach()
+        if connector is not None:
+            try:
+                connector._close()  
+            except Exception:
+                logging.getLogger(__name__).debug("Error releasing a dead-loop Zebpay proxy connector.", exc_info=True)
+        setattr(factory, attr, None)
+
+
+def _prune_dead_loops() -> None:
+    for key in [key for key in _PROXIED_CONNECTIONS if key[0].is_closed()]:
+        _discard_on_dead_loop(_PROXIED_CONNECTIONS.pop(key))
+        _PROXIED_USERS.pop(key, None)
+
+
+async def close_proxied_connections() -> None:
+    """
+    Shutdown hook: close every shared Zebpay candles proxy session on the running
+    loop (and release those left on closed loops), whoever is still using them.
+    """
+    _prune_dead_loops()
+    loop = asyncio.get_running_loop()
+    for key in [key for key in _PROXIED_CONNECTIONS if key[0] is loop]:
+        factory = _PROXIED_CONNECTIONS.pop(key)
+        _PROXIED_USERS.pop(key, None)
+        try:
+            await factory.close()
+        except Exception:
+            logging.getLogger(__name__).warning("Error closing a Zebpay candles proxy session.", exc_info=True)
+
+
+class _ZebpayProxyConnections:
+    """
+    REST connections for the Zebpay candles feeds. Feeds on one loop going through
+    the same proxy share one session; it is closed when the last of them closes.
+    """
+
+    def _factory(self):
+        proxy_url = exchange_web_utils.resolve_proxy_url()
+        if not proxy_url:
+            return exchange_web_utils._build_connections_factory(None)
+        _prune_dead_loops()
+        key = (asyncio.get_running_loop(), proxy_url)
+        if key not in _PROXIED_CONNECTIONS:
+            _PROXIED_CONNECTIONS[key] = exchange_web_utils._build_connections_factory(proxy_url)
+        _PROXIED_USERS.setdefault(key, set()).add(self)
+        return _PROXIED_CONNECTIONS[key]
+
+    async def get_rest_connection(self):
+        return await self._factory().get_rest_connection()
+
+    async def get_ws_connection(self):
+        return await self._factory().get_ws_connection()
+
+    async def close(self):
+        _prune_dead_loops()
+        loop = asyncio.get_running_loop()
+        for key in [key for key, users in _PROXIED_USERS.items() if key[0] is loop and self in users]:
+            users = _PROXIED_USERS[key]
+            users.discard(self)
+            if users:
+                continue
+            del _PROXIED_USERS[key]
+            factory = _PROXIED_CONNECTIONS.pop(key, None)
+            if factory is not None:
+                try:
+                    await factory.close()
+                except Exception:
+                    logging.getLogger(__name__).warning("Error closing a Zebpay candles proxy session.", exc_info=True)
+
+
 class ZebpaySpotCandles(CandlesBase):
     _logger: Optional[HummingbotLogger] = None
 
@@ -37,6 +143,7 @@ class ZebpaySpotCandles(CandlesBase):
         super().__init__(trading_pair, interval, max_records)
         self._api_factory = WebAssistantsFactory(
             throttler=AsyncThrottler(rate_limits=self.rate_limits),
+            connections_factory=_ZebpayProxyConnections(),
             rest_pre_processors=[ZebpayUserAgentRESTPreProcessor()],
         )
         self._polling_task: Optional[asyncio.Task] = None
@@ -115,6 +222,24 @@ class ZebpaySpotCandles(CandlesBase):
 
     def get_exchange_trading_pair(self, trading_pair: str) -> str:
         return trading_pair.upper()
+
+    async def fetch_candles(self,
+                            start_time: Optional[int] = None,
+                            end_time: Optional[int] = None,
+                            limit: Optional[int] = None):
+        for attempt in range(CONSTANTS.CONNECTION_RETRIES + 1):
+            try:
+                return await super().fetch_candles(start_time=start_time, end_time=end_time, limit=limit)
+            except _RETRYABLE_ERRORS as e:
+                if attempt == CONSTANTS.CONNECTION_RETRIES:
+                    raise
+                self.logger().warning(f"Zebpay kline request failed ({type(e).__name__}: {e}); retrying.")
+                await self._sleep(self._retry_delay(attempt))
+
+    @staticmethod
+    def _retry_delay(attempt: int) -> float:
+        """Linear backoff with full jitter, so feeds sharing a proxy don't retry in lockstep."""
+        return CONSTANTS.RETRY_BASE_DELAY * (attempt + 1) * random.uniform(0.5, 1.5)
 
     async def fill_historical_candles(self):
         if self._historical_fill_in_progress:
@@ -220,6 +345,10 @@ class ZebpaySpotCandles(CandlesBase):
                 pass
         self._historical_fill_task = None
         self._historical_fill_in_progress = False
+        try:
+            await self._api_factory.close()
+        except Exception:
+            self.logger().warning("Error closing the Zebpay candles connections.", exc_info=True)
 
     def _get_rest_candles_params(
         self,

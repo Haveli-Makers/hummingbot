@@ -33,6 +33,9 @@ TRADE_HISTORY_ACCOUNT_PATH_URL = "/exchange/v1/orders/trade_history"
 ORDER_EDIT_PATH_URL = "/exchange/v1/orders/edit"
 
 WS_HEARTBEAT_TIME_INTERVAL = 30
+# Seconds between REST checks of balances and tracked orders while the private stream is up: this bounds how long a
+# message the stream missed goes unnoticed. A silent stream falls back to every 5 s.
+REST_CHECK_INTERVAL = 60.0
 # Levels per side on the "{pair}@orderbook@{depth}" channel. CoinDCX offers 10, 20 and 50; 50 matches the REST book.
 ORDER_BOOK_DEPTH = 50
 
@@ -63,6 +66,10 @@ TRADE_EVENT_TYPE = "new-trade"
 ORDER_UPDATE_EVENT_TYPE = "order-update"
 BALANCE_UPDATE_EVENT_TYPE = "balance-update"
 TRADE_UPDATE_EVENT_TYPE = "trade-update"
+# What account stream listeners (CoindcxExchange.add_account_stream_listener) are told each message is.
+ACCOUNT_STREAM_KINDS = {ORDER_UPDATE_EVENT_TYPE: "order", TRADE_UPDATE_EVENT_TYPE: "trade",
+                        BALANCE_UPDATE_EVENT_TYPE: "balance"}
+ACCOUNT_STREAM_RECONNECTED = "reconnected"
 
 ECODE_BINANCE = "B"
 ECODE_COINDCX = "I"

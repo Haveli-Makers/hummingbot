@@ -566,6 +566,29 @@ class CoindcxUserStreamLivenessTests(IsolatedAsyncioWrapperTestCase):
         stream._client = self.client(ping_interval=60.0, ping_timeout=30.0)  # a heartbeat slower than a minute
         self.assertEqual(exchange.SHORT_POLL_INTERVAL, exchange._get_poll_interval(now))
 
+    def test_the_account_is_checked_over_rest_every_minute_while_the_stream_is_up(self):
+        exchange = CoindcxExchange(coindcx_api_key="", coindcx_api_secret="", trading_pairs=["ETH-INR"])
+        stream = exchange._user_stream_tracker.data_source
+        now = 1795675620.0
+
+        stream._last_recv_time = now - CONSTANTS.WS_HEARTBEAT_TIME_INTERVAL  # the last ping
+        self.assertEqual(60.0, CONSTANTS.REST_CHECK_INTERVAL)
+        self.assertEqual(CONSTANTS.REST_CHECK_INTERVAL, exchange._get_poll_interval(now))
+
+    def test_a_rest_check_starts_once_a_minute_while_the_stream_is_up(self):
+        exchange = CoindcxExchange(coindcx_api_key="", coindcx_api_secret="", trading_pairs=["ETH-INR"])
+        stream = exchange._user_stream_tracker.data_source
+        start = 1795675620  # a whole minute
+        exchange._last_timestamp = start
+        checks = []
+        for second in range(1, 181):  # three minutes of one-second ticks, the stream heard from all along
+            stream._last_recv_time = start + second
+            exchange.tick(start + second)
+            if exchange._poll_notifier.is_set():  # what starts the status polling loop's REST reads
+                checks.append(second)
+                exchange._poll_notifier.clear()
+        self.assertEqual([60, 120, 180], checks)
+
     async def test_a_reconnect_has_the_connector_catch_up_over_rest(self):
         connector = MagicMock()
         connector._sync_after_user_stream_gap = AsyncMock()
@@ -707,3 +730,90 @@ class CoindcxNetworkCheckTests(IsolatedAsyncioWrapperTestCase):
             self.assertEqual(1, self.exchange._failed_network_checks)
 
         self.assertEqual(NetworkStatus.CONNECTED, first)
+
+
+class CoindcxAccountStreamListenerTests(IsolatedAsyncioWrapperTestCase):
+    """Every private stream message, for the whole account, reaches the account stream listeners (the account monitor)."""
+    level = 0
+
+    def setUp(self):
+        super().setUp()
+        self.exchange = CoindcxExchange(coindcx_api_key="key", coindcx_api_secret="secret",
+                                        trading_pairs=["ETH-INR"], trading_required=False)
+        self.exchange._initialize_trading_pair_symbols_from_exchange_info(MARKETS)
+        self.exchange._set_current_timestamp(1795675600)
+        self.exchange.start_tracking_order(order_id="haveli-B1", exchange_order_id="4075000764", trading_pair="ETH-INR",
+                                           trade_type=TradeType.BUY, price=Decimal("170000"),
+                                           amount=Decimal("0.0007"), order_type=OrderType.LIMIT)
+        self.heard = []
+        self.exchange.add_account_stream_listener(lambda kind, message: self.heard.append((kind, message)))
+        self.log_records = []
+        self.exchange.logger().setLevel(1)
+        self.exchange.logger().addHandler(self)
+
+    def tearDown(self):
+        self.exchange.logger().removeHandler(self)
+        super().tearDown()
+
+    def handle(self, record):
+        self.log_records.append(record)
+
+    async def listen(self, *events):
+        queue = AsyncMock()
+        queue.get.side_effect = list(events) + [asyncio.CancelledError()]
+        self.exchange._user_stream_tracker._user_stream = queue
+        with self.assertRaises(asyncio.CancelledError):
+            await self.exchange._user_stream_event_listener()
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    async def test_every_account_message_is_passed_on_with_its_kind(self):
+        other_bots_order = {"id": "4126135554", "client_order_id": "f1ed1f6f_1795869371758508916", "market": "ETHINR",
+                            "side": "buy", "status": "open", "price_per_unit": 170305.2, "total_quantity": 1.179,
+                            "remaining_quantity": 1.179}
+        ours = {"id": "4075000764", "client_order_id": "haveli-B1", "status": "open", "updated_at": 1795675620000}
+        trade = {"o": 4126135554, "c": "f1ed1f6f_1795869371758508916", "t": 352924124, "s": "ETHINR",
+                 "p": "170305.2", "q": "0.1", "T": 1795870640000, "f": "0.085"}
+        balance = {"balance": "35483.59", "locked_balance": "515607.29", "currency_short_name": "INR"}
+
+        await self.listen({"event": CONSTANTS.ORDER_UPDATE_EVENT_TYPE, "data": json.dumps([other_bots_order, ours])},
+                          {"event": CONSTANTS.TRADE_UPDATE_EVENT_TYPE, "data": json.dumps([trade])},
+                          {"event": CONSTANTS.BALANCE_UPDATE_EVENT_TYPE, "data": balance})
+
+        self.assertEqual([("order", other_bots_order), ("order", ours), ("trade", trade), ("balance", balance)],
+                         self.heard)
+        self.assertEqual(OrderState.OPEN, self.exchange.in_flight_orders["haveli-B1"].current_state)  # still processed
+        self.assertEqual(Decimal("551090.88"), self.exchange.get_balance("INR"))
+
+    async def test_a_failing_listener_is_logged_and_the_stream_goes_on(self):
+        def broken(kind, message):
+            raise ValueError("boom")
+        self.exchange.add_account_stream_listener(broken)
+
+        await self.listen({"event": CONSTANTS.ORDER_UPDATE_EVENT_TYPE, "data": json.dumps([
+            {"id": "4075000764", "client_order_id": "haveli-B1", "status": "open", "updated_at": 1795675620000}])})
+
+        self.assertEqual(1, len(self.heard))  # the first listener still heard it
+        self.assertEqual(OrderState.OPEN, self.exchange.in_flight_orders["haveli-B1"].current_state)
+        self.assertTrue(any(record.levelname == "ERROR" and
+                            record.getMessage() == "An account stream listener failed on a order message."
+                            for record in self.log_records))
+
+    async def test_listeners_are_told_when_the_stream_comes_back_from_a_gap(self):
+        self.exchange._update_balances = AsyncMock()
+        self.exchange._update_order_status = AsyncMock()
+
+        await self.exchange._sync_after_user_stream_gap()
+
+        self.assertEqual([(CONSTANTS.ACCOUNT_STREAM_RECONNECTED, {})], self.heard)
+
+    async def test_a_removed_listener_hears_nothing_more(self):
+        listener = MagicMock()
+        self.exchange.add_account_stream_listener(listener)
+        self.exchange.remove_account_stream_listener(listener)
+        self.exchange.remove_account_stream_listener(listener)  # removing twice is harmless
+
+        await self.listen({"event": CONSTANTS.BALANCE_UPDATE_EVENT_TYPE,
+                           "data": {"balance": "1", "locked_balance": "0", "currency_short_name": "INR"}})
+
+        listener.assert_not_called()

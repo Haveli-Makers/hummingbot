@@ -127,7 +127,7 @@ behind the same warning that is legitimate for CoinSwitch and CSX.
 | CoinDCX | `coindcx_api_key`, `coindcx_api_secret` | Optional `coindcx_proxy_url` sends all CoinDCX traffic through a proxy (e.g. for an IP-whitelisted key); keep `COINDCX_READY_TIMEOUT=60` with it |
 | CSX | `csx_api_key`, `csx_api_secret` (sub-account keys; master keys get 401) | `csx_proxy_url` is **required**: CSX answers 403 to any IP that isn't whitelisted. `CSX_NO_REST_TRADE_HISTORY=true` (see above). No account WebSocket: balances and orders are polled every 2–3 s |
 | CoinSwitch | `coinswitch_api_key`, `coinswitch_api_secret` | `COINSWITCH_NO_REST_TRADE_HISTORY=true` (see above) |
-| ZebPay | `zebpay_api_key`, `zebpay_api_secret` | No account WebSocket: its user stream polls balances, open orders and fills over REST, so its waits are longer, and test 10 checks that poll rather than a socket |
+| ZebPay | `zebpay_api_key`, `zebpay_api_secret` | `zebpay_proxy_url` is **required**: ZebPay only answers allowlisted IPs (empty falls back to the `ZEBPAY_PROXY_URL` environment variable). Orders must be ₹99 or more. No WebSocket at all: the order book, balances, open orders and fills are polled over REST, so its waits are longer, and test 10 checks that poll rather than a socket |
 
 An empty `{KEY}_CRED_…=` line is not passed to the connector, so an optional setting can stay blank.
 

@@ -11,6 +11,8 @@ MAX_ORDER_ID_LEN = 32
 # Spot API base URL (REST only — Zebpay spot exposes no WebSocket feed).
 REST_URL = "https://sapi.zebpay.com"
 
+PROXY_URL_ENV_VAR = "ZEBPAY_PROXY_URL"
+
 # ── Public endpoints (no auth required) ───────────────────────────────────────
 EXCHANGE_INFO_PATH_URL = "/api/v2/ex/exchangeInfo"
 CURRENCIES_PATH_URL = "/api/v2/ex/currencies"

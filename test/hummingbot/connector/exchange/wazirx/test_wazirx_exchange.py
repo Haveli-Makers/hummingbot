@@ -20,7 +20,7 @@ from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.test_support.exchange_connector_test import AbstractExchangeConnectorTests
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
 from hummingbot.core.data_type.trade_fee import (
     AddedToCostTradeFee,
     DeductedFromReturnsTradeFee,
@@ -1032,11 +1032,11 @@ class WazirxFillOrderingReviewFixTests(IsolatedAsyncioWrapperTestCase):
         self.exchange._set_trading_pair_symbol_map(
             bidict({"coinalphahbot": self.trading_pair}))
 
-    def _order(self, amount="1.0") -> InFlightOrder:
+    def _order(self, amount="1.0", trade_type=TradeType.BUY) -> InFlightOrder:
         order = InFlightOrder(
             client_order_id="x-WZ-1", exchange_order_id="ex-1",
             trading_pair=self.trading_pair, order_type=OrderType.LIMIT,
-            trade_type=TradeType.BUY, price=Decimal("100"),
+            trade_type=trade_type, price=Decimal("100"),
             amount=Decimal(amount), creation_timestamp=1_700_000_000.0,
         )
         self.exchange._order_tracker.start_tracking_order(order)
@@ -1069,6 +1069,32 @@ class WazirxFillOrderingReviewFixTests(IsolatedAsyncioWrapperTestCase):
             order, {"z": "1.0", "p": "100", "E": 1}, "ex-1")
         self.assertGreater(order.cumulative_fee_paid("HBOT"), Decimal("0"))
 
+    async def test_synthesized_fill_is_priced_at_the_average_not_the_limit(self):
+        # Live 14 Dec: a buy limited at 4,893,120 executed near 4,844,000 but was recorded at
+        # its limit, because `p` is the order's price; the average fill price is `v`.
+        for trade_type, average in ((TradeType.BUY, "99"), (TradeType.SELL, "101")):
+            with self.subTest(trade_type=trade_type):
+                await self.asyncSetUp()
+                order = self._order(trade_type=trade_type)
+                self.exchange._record_outstanding_fill(
+                    order, {"z": "1.0", "p": "100", "v": average, "E": 1}, "ex-1")
+                self.assertEqual(Decimal(average), order.order_fills["ex-1-1.0"].fill_price)
+                self.assertEqual(Decimal(average), order.executed_amount_quote)
+
+    async def test_an_impossible_average_price_falls_back_to_the_limit(self):
+        # A buy can't average above its limit or a sell below it, and a value far off the limit
+        # (here a quantity) means `v` isn't a price at all: record the limit and say so.
+        cases = ((TradeType.BUY, "100.5"), (TradeType.BUY, "1.0"), (TradeType.SELL, "99.5"),
+                 (TradeType.BUY, None))
+        for trade_type, average in cases:
+            with self.subTest(trade_type=trade_type, average=average):
+                await self.asyncSetUp()
+                order = self._order(trade_type=trade_type)
+                with self.assertLogs(level="WARNING"):
+                    self.exchange._record_outstanding_fill(
+                        order, {"z": "1.0", "p": "100", "v": average, "E": 1}, "ex-1")
+                self.assertEqual(Decimal("100"), order.order_fills["ex-1-1.0"].fill_price)
+
     async def test_null_numeric_fields_do_not_raise(self):
         # An explicit JSON null makes Decimal(str(None)) raise InvalidOperation,
         # which the listener's broad `except Exception` turns into a dropped
@@ -1077,6 +1103,30 @@ class WazirxFillOrderingReviewFixTests(IsolatedAsyncioWrapperTestCase):
         self.exchange._record_outstanding_fill(
             order, {"z": "0.5", "p": None, "E": None}, "ex-1")
         self.assertEqual(Decimal("0.5"), order.executed_amount_base)
+
+    async def test_real_trades_after_a_synthesized_fill_are_not_counted_again(self):
+        # The terminal frame's `z` already covers the whole order. The ownTrade (or REST
+        # trade) that arrives later carries the venue's own trade id, so the tracker's
+        # trade-id dedup can't catch it and the order would be filled twice.
+        order = self._order()
+        self.exchange._record_outstanding_fill(order, {"z": "1.0", "p": "100", "E": 1}, "ex-1")
+
+        async def late_own_trade():
+            yield {"stream": "ownTrade",
+                   "data": {"t": "777", "o": "ex-1", "c": "x-WZ-1", "p": "100", "q": "1.0", "w": "100",
+                            "f": "0.2", "U": "hbot", "E": 2}}
+
+        with patch.object(self.exchange, "_iter_user_event_queue", late_own_trade):
+            await self.exchange._user_stream_event_listener()
+        self.assertEqual(Decimal("1.0"), order.executed_amount_base)
+
+        # REST still reports the trade (the e2e suite cross-checks fills against it), but applying
+        # it is a no-op too: the REST poll and the suite apply trades through the order tracker.
+        self.exchange._order_tracker.process_trade_update(TradeUpdate(
+            trade_id="777", client_order_id="x-WZ-1", exchange_order_id="ex-1", trading_pair=self.trading_pair,
+            fee=AddedToCostTradeFee(), fill_base_amount=Decimal("1.0"), fill_quote_amount=Decimal("100"),
+            fill_price=Decimal("100"), fill_timestamp=3))
+        self.assertEqual(Decimal("1.0"), order.executed_amount_base)
 
 
 class WazirxExchangeApiKeyRotationTests(IsolatedAsyncioWrapperTestCase):

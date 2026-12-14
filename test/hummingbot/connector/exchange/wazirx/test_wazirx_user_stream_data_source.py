@@ -247,16 +247,32 @@ class WazirxUserStreamReviewFixTests(IsolatedAsyncioWrapperTestCase):
         q = asyncio.Queue()
         self.assertEqual(0.0, self.source.last_recv_time)
 
-        for noise in ({"event": "pong"},
-                      {"event": "subscribed", "streams": ["orderUpdate"]}):
-            self.source._handle_frame(noise, q)
+        self.source._handle_frame({"event": "pong"}, q)
         self.assertEqual(0.0, self.source.last_recv_time,
-                         "a pong/ack must not make a dead stream look alive")
+                         "a pong must not make a dead stream look alive")
         self.assertTrue(q.empty())
 
         self.source._handle_frame({"stream": "ownTrade", "data": {"t": "1"}}, q)
         self.assertGreater(self.source.last_recv_time, 0.0)
         self.assertEqual(1, q.qsize())
+
+    async def test_subscribed_ack_marks_an_idle_stream_alive(self):
+        # The account streams push only on change: on an idle account the ack is the
+        # only frame after subscribing, and without it the connector never gets ready.
+        q = asyncio.Queue()
+        self.source._handle_frame({"event": "subscribed", "id": 0}, q)
+        self.assertGreater(self.source.last_recv_time, 0.0)
+        self.assertTrue(q.empty())
+
+    async def test_failed_ping_closes_the_socket_to_reconnect(self):
+        ws = MagicMock(closed=False)
+        ws.send_json = AsyncMock(side_effect=ConnectionResetError("gone"))
+        ws.close = AsyncMock()
+        self.source._ws = ws
+        with patch.object(CONSTANTS, "WS_HEARTBEAT_TIME_INTERVAL", 0), self.assertLogs(level="WARNING") as cm:
+            await self.source._ping_loop()
+        ws.close.assert_awaited_once()
+        self.assertTrue(any("ping failed" in line for line in cm.output))
 
     async def test_error_frame_is_logged_and_forces_reconnect(self):
         # A rejected auth_key arrives as an error frame. Previously it was silently

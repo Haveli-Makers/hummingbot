@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 import aiohttp
 from bidict import bidict
 
+from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.constants import s_decimal_NaN
 from hummingbot.connector.exchange.wazirx import (
     wazirx_constants as CONSTANTS,
@@ -37,6 +38,24 @@ class WazirxAPIError(IOError):
         super().__init__(message)
         self.status = status
         self.code = code
+
+
+class WazirxOrderTracker(ClientOrderTracker):
+    """
+    Drops the real trades of an order whose fill was recorded in full from its terminal orderUpdate (see
+    WazirxExchange._record_outstanding_fill). They are the same execution under the venue's own trade id, which
+    the trade-id dedup can't match. Every fill path applies trades through here: the ownTrade stream, the REST
+    poll, and any direct caller of _all_trade_updates_for_order, which itself still reports what REST says.
+    """
+
+    def __init__(self, connector, synthesized_fill_order_ids: set):
+        super().__init__(connector=connector)
+        self._synthesized_fill_order_ids = synthesized_fill_order_ids
+
+    def process_trade_update(self, trade_update: TradeUpdate):
+        if trade_update.client_order_id in self._synthesized_fill_order_ids:
+            return
+        super().process_trade_update(trade_update)
 
 
 class WazirxExchange(ExchangePyBase):
@@ -73,6 +92,9 @@ class WazirxExchange(ExchangePyBase):
         self._domain = domain
         self._trading_required = trading_required
         self._trading_pairs = trading_pairs
+        # Orders recorded in full from a terminal orderUpdate (see _record_outstanding_fill). Set before
+        # super().__init__, which creates the order tracker that reads it.
+        self._synthesized_fill_order_ids: set = set()
         super().__init__(balance_asset_limit, rate_limits_share_pct)
         self._key_pool = WazirxApiKeyPool(
             auths=[self._auth] + [self._create_auth(key, secret) for key, secret in self._api_credentials[1:]],
@@ -664,6 +686,9 @@ class WazirxExchange(ExchangePyBase):
                 self.logger().error("Unexpected error in user stream listener loop.", exc_info=True)
                 await self._sleep(5.0)
 
+    def _create_order_tracker(self) -> ClientOrderTracker:
+        return WazirxOrderTracker(connector=self, synthesized_fill_order_ids=self._synthesized_fill_order_ids)
+
     def _record_outstanding_fill(self, tracked_order: InFlightOrder, data: Dict[str, Any],
                                  exchange_order_id: str) -> None:
         """
@@ -672,19 +697,18 @@ class WazirxExchange(ExchangePyBase):
         ``z`` is the cumulative executed base quantity on the frame. If it exceeds
         what the tracker has applied, the matching ``ownTrade`` has not arrived yet —
         and once the terminal state is processed the completion event is already
-        emitted, so waiting for it is too late. The trade id is keyed on the
-        cumulative value, so the real ``ownTrade`` (keyed on the venue's ``t``) can
-        still land afterwards without this having over-counted: the delta is
-        recomputed from ``executed_amount_base`` each time.
+        emitted, so waiting for it is too late. ``z`` on a terminal frame is the
+        order's final executed amount, so this completes the order: its id goes into
+        ``_synthesized_fill_order_ids``, and ``WazirxOrderTracker`` drops its real
+        trades (``ownTrade`` and REST, keyed on the venue's ``t``) from then on
+        instead of counting the same execution a second time.
         """
         filled_total = Decimal(str(data.get("z") or "0"))
         delta = filled_total - tracked_order.executed_amount_base
         if delta <= Decimal("0"):
             return  # ownTrade already delivered everything — nothing outstanding
 
-        avg_price = Decimal(str(data.get("Z") or data.get("p") or "0"))
-        if avg_price <= Decimal("0"):
-            avg_price = tracked_order.price
+        avg_price = self._terminal_average_price(tracked_order, data)
         fee_pct = self.estimate_fee_pct(tracked_order.order_type is OrderType.LIMIT_MAKER)
         fee = TradeFeeBase.new_spot_fee(
             fee_schema=self.trade_fee_schema(),
@@ -708,6 +732,33 @@ class WazirxExchange(ExchangePyBase):
             fill_price=avg_price,
             fill_timestamp=float(data.get("E") or data.get("O") or 0) / 1000,
         ))
+        # Forget orders the tracker no longer holds: no trade can reach them any more.
+        self._synthesized_fill_order_ids.intersection_update(self._order_tracker.all_fillable_orders)
+        self._synthesized_fill_order_ids.add(tracked_order.client_order_id)
+
+    def _terminal_average_price(self, tracked_order: InFlightOrder, data: Dict[str, Any]) -> Decimal:
+        """
+        The average fill price on an ``orderUpdate``: its ``v`` field. ``p`` is the order's
+        limit price, which overstates a crossing buy (and understates a crossing sell) by how
+        far it crossed the book. ``v`` is taken only where a real average can lie: at or better
+        than the limit, and within a factor of two of it. Anything else means ``v`` isn't the
+        average price the docs describe, so the limit is recorded instead, with a warning.
+        """
+        limit = Decimal(str(data.get("p") or "0"))
+        if limit <= Decimal("0"):
+            limit = tracked_order.price
+        average = Decimal(str(data.get("v") or "0"))
+        if tracked_order.trade_type is TradeType.BUY:
+            plausible = limit / 2 < average <= limit
+        else:
+            plausible = limit <= average < limit * 2
+        if plausible:
+            return average
+        self.logger().warning(
+            f"WazirX orderUpdate for {tracked_order.client_order_id} gives average price v={data.get('v')!r}, "
+            f"which a {tracked_order.trade_type.name} limited at {limit} can't fill at; recording the fill at "
+            f"the limit price instead.")
+        return limit
 
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
         trade_updates: List[TradeUpdate] = []

@@ -194,15 +194,21 @@ class _FailCollector(EventListener):
 
     def __init__(self) -> None:
         super().__init__()
-        self._failed_ids: set = set()
+        self._reasons: dict = {}  # client order id -> why it failed
 
     def __call__(self, event: MarketOrderFailureEvent) -> None:
         oid = getattr(event, "order_id", None)
         if oid:
-            self._failed_ids.add(oid)
+            message = getattr(event, "error_message", None) or "no reason given"
+            error_type = getattr(event, "error_type", None)
+            self._reasons[oid] = f"{error_type}: {message}" if error_type else message
 
     def has_failed(self, client_id: str) -> bool:
-        return client_id in self._failed_ids
+        return client_id in self._reasons
+
+    def reason(self, client_id: str) -> str:
+        """The connector's own explanation: its size check, or the exchange's error reply."""
+        return self._reasons.get(client_id, "no reason given")
 
 
 # ─── Connector wrapper ────────────────────────────────────────────────────────
@@ -333,9 +339,8 @@ async def wait_for_order_open(
         # Fast-rejection: exchange may reject and remove the order before our first poll.
         if cx._failure_collector.has_failed(client_id):
             cx.log(
-                f"Order {client_id} received OrderFailure event — exchange rejected it. "
-                "Possible causes: insufficient balance, trading rule violation, or "
-                "invalid credentials. Check your .env amounts and account balance.",
+                f"Order {client_id} received OrderFailure event — rejected. "
+                f"Reason: {cx._failure_collector.reason(client_id)}",
                 "warning",
             )
             return None
@@ -363,8 +368,8 @@ async def wait_for_order_open(
     # Timeout — do a final failure check before reporting
     if cx._failure_collector.has_failed(client_id):
         cx.log(
-            f"Order {client_id} received OrderFailure event (detected at timeout). "
-            "Exchange rejected the order.",
+            f"Order {client_id} received OrderFailure event (detected at timeout) — rejected. "
+            f"Reason: {cx._failure_collector.reason(client_id)}",
             "warning",
         )
         return None
@@ -735,7 +740,7 @@ async def verify_personal_trades_cache(cx: ConnectorWrapper, order) -> None:
 
     An empty REST result is only tolerated for a connector explicitly declared as
     having no per-order trades endpoint (``NO_REST_TRADE_HISTORY=true`` in .env,
-    which is CoinSwitch today). For every other venue an empty result IS the
+    which is CoinSwitch and CSX today). For every other venue an empty result IS the
     failure: it means the REST fill path returned nothing for an order we know
     filled. Skipping unconditionally removed the only reconciliation of the fills
     CoinSwitch now synthesizes from `z`, and hid a genuinely broken REST fill path
@@ -1094,16 +1099,11 @@ async def cx(request) -> ConnectorWrapper:
             f"\n[{cfg.connector_name}] Authentication check failed — all account balances "
             f"are zero after 45 s (REST + WebSocket combined wait).\n\n"
             f"  Balance dict: {all_bal}\n\n"
-            f"  DIAGNOSIS: Run the standalone auth checker first:\n"
-            f"    python test/e2e_tests/check_wazirx_auth.py\n\n"
-            f"  It tests multiple auth methods and shows the raw WazirX response,\n"
-            f"  including whether HMAC signing and WebSocket auth work.\n\n"
             f"  HOW TO FIX:\n"
-            f"  1. Run check_wazirx_auth.py and check which step passes/fails.\n"
-            f"  2. Verify {cfg.key}_CRED_* values in .env match your exchange API\n"
+            f"  1. Verify {cfg.key}_CRED_* values in .env match your exchange API\n"
             f"     credentials exactly (case-sensitive, no extra spaces).\n"
-            f"  3. Ensure the API key has 'Read' AND 'Trade' permissions.\n"
-            f"  4. If the account genuinely has zero assets, fund it before testing."
+            f"  2. Ensure the API key has 'Read' AND 'Trade' permissions.\n"
+            f"  3. If the account genuinely has zero assets, fund it before testing."
         )
 
     wrapper = ConnectorWrapper(connector, cfg)
@@ -1533,9 +1533,8 @@ class TestConnectorE2E:
             await asyncio.sleep(1)
             if cx._failure_collector.has_failed(setup_buy_id):
                 pytest.skip(
-                    f"[{cx.cfg.connector_name}] Setup BUY was rejected by the exchange. "
-                    f"Check that {cx.cfg.limit_sell_amount} {base_token} meets the minimum "
-                    "order size and that the price is valid."
+                    f"[{cx.cfg.connector_name}] Setup BUY was rejected. "
+                    f"Reason: {cx._failure_collector.reason(setup_buy_id)}"
                 )
 
             # Poll balance: WazirX sends balanceUpdate via WebSocket within ~1 s of fill.
@@ -1835,7 +1834,7 @@ class TestConnectorE2E:
             if cx._failure_collector.has_failed(buy_id):
                 pytest.skip(
                     f"[{cx.cfg.connector_name}] WS-probe taker BUY was rejected — cannot test "
-                    "the websocket balance path. Check minimum order size in .env."
+                    f"the websocket balance path. Reason: {cx._failure_collector.reason(buy_id)}"
                 )
 
             # ── Isolated websocket window — NO _update_balances() in here ──────

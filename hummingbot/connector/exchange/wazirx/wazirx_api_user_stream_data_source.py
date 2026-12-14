@@ -119,8 +119,11 @@ class WazirxAPIUserStreamDataSource(UserStreamTrackerDataSource):
         """
         Route one decoded frame. Returns True if the socket should be torn down.
 
-        Only frames carrying ``stream`` are real account data, and ONLY those may
-        refresh ``last_recv_time``. Stamping it for every TEXT frame made a failed
+        Only frames carrying ``stream`` are real account data, and only those and
+        the ``subscribed`` ack may refresh ``last_recv_time``. The account streams
+        push only on change, so on an idle account the ack is the one sign that the
+        subscribe worked; without it the connector never reports ready.
+        Stamping it for every TEXT frame made a failed
         subscribe look healthy: the 30s app-level ping keeps producing pongs, so
         ``_is_user_stream_initialized()`` reports ready and ``_get_poll_interval()``
         picks LONG_POLL_INTERVAL — REST polling slows down while zero account data
@@ -140,6 +143,8 @@ class WazirxAPIUserStreamDataSource(UserStreamTrackerDataSource):
             return False
         if event in ("subscribed", "unsubscribed", "subscribe", "unsubscribe"):
             self.logger().info(f"WazirX user stream {event}: {data}")
+            if event == "subscribed":
+                self._last_recv_time = time.time()
             return False
         if event == "error" or "error" in data:
             # A rejected auth_key lands here. Surface it loudly and force a
@@ -160,7 +165,15 @@ class WazirxAPIUserStreamDataSource(UserStreamTrackerDataSource):
         except asyncio.CancelledError:
             pass
         except Exception:
-            pass
+            # Without pings WazirX idles the socket out. Close it, so the listener's
+            # loop ends and reconnects now instead.
+            self.logger().warning("WazirX user stream ping failed; reconnecting.", exc_info=True)
+            ws = self._ws
+            if ws is not None:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
 
     async def stop(self):
         if self._ws is not None:

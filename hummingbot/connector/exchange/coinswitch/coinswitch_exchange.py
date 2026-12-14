@@ -577,12 +577,17 @@ class CoinswitchExchange(ExchangePyBase):
                         self._process_order_frame(frame)
 
                     if not self._process_order_frame(event_message):
+                        # An order that has already finished is still in the fillable
+                        # map: its late or repeated frames have nothing to retry.
+                        if exchange_order_id in self._order_tracker.all_fillable_orders_by_exchange_order_id:
+                            continue
                         # Not tracked yet: the /orderupdates push beat the REST
                         # place_order response that assigns exchange_order_id. Hold
                         # the frame briefly instead of dropping it — CoinSwitch has
                         # no per-order trades endpoint, so nothing would ever
                         # re-deliver this fill and the order would complete with
-                        # executed_amount_base == 0.
+                        # executed_amount_base == 0. _place_order_and_process_update
+                        # replays it as soon as that response lands.
                         self._defer_order_frame(exchange_order_id, event_message)
 
             except asyncio.CancelledError:
@@ -592,6 +597,20 @@ class CoinswitchExchange(ExchangePyBase):
                 await self._sleep(5.0)
 
     # ── Order-frame handling ───────────────────────────────────────────────────
+
+    async def _place_order_and_process_update(self, order: InFlightOrder, **kwargs) -> str:
+        """
+        Places the order, then applies its /orderupdates frame if that frame beat this REST response and was
+        deferred: a marketable order can send its only frame first, and then no later frame comes to replay it.
+        """
+        exchange_order_id = await super()._place_order_and_process_update(order, **kwargs)
+        deferred = self._deferred_order_frames.get(str(exchange_order_id))
+        if deferred is not None:
+            # The tracker applies the OPEN update above in a task of its own, so the order doesn't have its
+            # exchange id yet; give it now, or the frame can't be matched to the order.
+            order.update_exchange_order_id(str(exchange_order_id))
+            self._process_order_frame(deferred[1])
+        return exchange_order_id
 
     def _defer_order_frame(self, exchange_order_id: str, frame: Dict[str, Any]) -> None:
         """Hold an unmatched order frame for a short retry window (latest wins)."""
@@ -649,7 +668,7 @@ class CoinswitchExchange(ExchangePyBase):
         if delta > Decimal("0") and exchange_order_id not in self._rest_fill_order_ids:
             avg_price = Decimal(str(
                 event_message.get("v") or event_message.get("p") or "0"))
-            fee = self._synthetic_fill_fee(tracked_order, delta, avg_price)
+            fee = self._synthetic_fill_fee(tracked_order)
             trade_update = TradeUpdate(
                 trade_id=f"{exchange_order_id}-{filled_total}",
                 client_order_id=tracked_order.client_order_id,
@@ -673,17 +692,18 @@ class CoinswitchExchange(ExchangePyBase):
         self._order_tracker.process_order_update(order_update=order_update)
         return True
 
-    def _synthetic_fill_fee(self, order: InFlightOrder, amount: Decimal,
-                            price: Decimal) -> TradeFeeBase:
+    def _synthetic_fill_fee(self, order: InFlightOrder) -> TradeFeeBase:
         """
         Fee for a websocket-synthesized fill.
 
         The /orderupdates frame carries no commission field, so the fee is MODELLED
         from the connector's fee schema rather than left empty. Emitting a bare
-        ``new_spot_fee`` with no percent_token and no flat_fees reports zero, which
+        ``new_spot_fee`` with no percent and no flat_fees reports zero, which
         keeps ``order.cumulative_fee_paid`` at 0 for the whole lifetime of every
         order and silently understates costs in PnL and performance reporting —
         CoinSwitch's websocket is the only fill source, so nothing else corrects it.
+        The percent alone is enough: hummingbot charges price × amount × percent for
+        it, so adding the same amount as a flat fee as well would count it twice.
         """
         fee_pct = self.estimate_fee_pct(order.order_type is OrderType.LIMIT_MAKER)
         return TradeFeeBase.new_spot_fee(
@@ -691,7 +711,6 @@ class CoinswitchExchange(ExchangePyBase):
             trade_type=order.trade_type,
             percent=fee_pct,
             percent_token=order.quote_asset,
-            flat_fees=[TokenAmount(amount=fee_pct * amount * price, token=order.quote_asset)],
         )
 
     async def _format_trading_rules(self, exchange_info_dict: Dict[str, Any]) -> List[TradingRule]:

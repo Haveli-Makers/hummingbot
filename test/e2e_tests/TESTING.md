@@ -12,7 +12,7 @@ trade history).
 - [Prerequisites](#prerequisites)
 - [Configuration](#configuration)
 - [Running the Tests](#running-the-tests)
-- [The 8 Tests](#the-8-tests)
+- [The 10 Tests](#the-10-tests)
 - [Adding a New Exchange](#adding-a-new-exchange)
 - [How It Works Internally](#how-it-works-internally)
 - [Troubleshooting](#troubleshooting)
@@ -103,8 +103,9 @@ COINSWITCH_NO_REST_TRADE_HISTORY=true  # see below — set ONLY when truly unsup
 #### `{KEY}_NO_REST_TRADE_HISTORY`
 
 Declares that the venue has **no per-order trades REST endpoint**, so fills can only
-come from the websocket and there is nothing to reconcile them against. Set it for
-CoinSwitch; leave it unset everywhere else.
+come from the user stream and there is nothing to reconcile them against. Set it for
+CoinSwitch and CSX; leave it unset everywhere else. (CSX reads a fill from the order's
+own status and returns only the part not yet recorded, so REST is empty once it is.)
 
 It matters because `verify_personal_trades_cache` cross-checks in-memory fills against
 REST trade history. When REST returns nothing:
@@ -114,7 +115,21 @@ REST trade history. When REST returns nothing:
   demonstrably filled means the REST fill path is broken.
 
 Skipping unconditionally would hide a genuinely broken fill path on CoinDCX/WazirX
-behind the same warning that is legitimate for CoinSwitch.
+behind the same warning that is legitimate for CoinSwitch and CSX.
+
+### 5. The five INR exchanges
+
+`.env.example` has a ready block for each. Use **test-account keys**: the suite places real orders.
+
+| Exchange | Credentials | What else to know |
+|---|---|---|
+| WazirX | `wazirx_api_key`, `wazirx_api_secret` | API key rotation: up to five keys of one account, comma-separated and matched by position |
+| CoinDCX | `coindcx_api_key`, `coindcx_api_secret` | Optional `coindcx_proxy_url` sends all CoinDCX traffic through a proxy (e.g. for an IP-whitelisted key); keep `COINDCX_READY_TIMEOUT=60` with it |
+| CSX | `csx_api_key`, `csx_api_secret` (sub-account keys; master keys get 401) | `csx_proxy_url` is **required**: CSX answers 403 to any IP that isn't whitelisted. `CSX_NO_REST_TRADE_HISTORY=true` (see above). No account WebSocket: balances and orders are polled every 2–3 s |
+| CoinSwitch | `coinswitch_api_key`, `coinswitch_api_secret` | `COINSWITCH_NO_REST_TRADE_HISTORY=true` (see above) |
+| ZebPay | `zebpay_api_key`, `zebpay_api_secret` | No account WebSocket: its user stream polls balances, open orders and fills over REST, so its waits are longer, and test 10 checks that poll rather than a socket |
+
+An empty `{KEY}_CRED_…=` line is not passed to the connector, so an optional setting can stay blank.
 
 ### Global timing defaults
 
@@ -131,17 +146,20 @@ CONNECTOR_READY_TIMEOUT=60
 From the **repository root**, with the hummingbot conda env activated:
 
 ```bash
-# All enabled exchanges, all 8 tests
+# Check the .env without placing any order: lists the tests of each enabled exchange
+pytest test/e2e_tests/ --collect-only -q
+
+# All enabled exchanges, all 10 tests
 pytest test/e2e_tests/ -v
 
-# One specific exchange only
-pytest test/e2e_tests/ -v -k binance
+# One specific exchange only (the -k name is the connector name)
+pytest test/e2e_tests/ -v -k wazirx
 
 # One specific test across all exchanges
 pytest test/e2e_tests/ -v -k test_01_orderbook
 
 # One test on one exchange
-pytest test/e2e_tests/ -v -k "binance and test_02"
+pytest test/e2e_tests/ -v -k "wazirx and test_02"
 
 # Stop at first failure
 pytest test/e2e_tests/ -v -x
@@ -156,7 +174,7 @@ pytest test/e2e_tests/ -v -s
 
 ---
 
-## The 8 Tests
+## The 10 Tests
 
 | # | Name | What it checks |
 |---|---|---|
@@ -168,10 +186,17 @@ pytest test/e2e_tests/ -v -s
 | 06 | `test_06_edit_order_price_changed` | `cancel()` + new `buy()` at different price reflects changed price |
 | 07 | `test_07_balance_then_limit_sell_check_balance` | `get_available_balance()` decreases after a limit sell is placed |
 | 08 | `test_08_fetch_trades_match_in_memory` | `OrderFilledEvent`s collected during the session are internally consistent |
+| 09 | `test_09_last_trade_price_cache_matches_rest` | The order book's cached last-trade price is close to the REST last price |
+| 10 | `test_10_websocket_balance_update_isolated` | A filled order moves the cached balance through the user stream alone; the suite never calls the REST balance refresh |
 
-All orders are placed **well away from the market** (configurable `BUY_PRICE_OFFSET` /
-`SELL_PRICE_OFFSET`) so they will not fill during the test run. Teardown cancels
-everything regardless.
+Most orders are placed **well away from the market** (configurable `BUY_PRICE_OFFSET` /
+`SELL_PRICE_OFFSET`) so they do not fill. **Tests 07 and 10 are the exception:** they
+trade at the market. Test 07 buys the base asset only when the account holds less than
+`LIMIT_SELL_AMOUNT`, but it always ends by selling `LIMIT_SELL_AMOUNT` at the market:
+when the account already holds the base asset, it sells some of yours. Test 10 buys
+`LIMIT_BUY_AMOUNT` and sells back what it bought. These fills cost real money: the
+spread, the fees, and on INR sells 1% TDS. Teardown cancels the orders this run placed;
+`cancel_all()` only touches the connector's own orders, never others on the account.
 
 ---
 

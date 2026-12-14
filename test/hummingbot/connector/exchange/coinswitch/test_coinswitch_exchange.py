@@ -4,7 +4,7 @@ import re
 import time
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from aioresponses import aioresponses
 from bidict import bidict
@@ -672,6 +672,36 @@ class CoinswitchReviewFixTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual([], self.exchange._due_deferred_frames())
         self.assertNotIn("ex-gone", self.exchange._deferred_order_frames)
 
+    async def test_deferred_frame_is_replayed_when_the_placement_response_lands(self):
+        # A marketable order can send its only /orderupdates frame before the REST
+        # response; no later frame comes, so nothing else would replay it.
+        self.exchange._defer_order_frame("ex-9", self._frame(order_id="ex-9", status="EXECUTED", z="1.0"))
+        order = InFlightOrder(
+            client_order_id="x-CS-9", trading_pair=self.trading_pair, order_type=OrderType.LIMIT,
+            trade_type=TradeType.BUY, price=Decimal("100"), amount=Decimal("1.0"),
+            creation_timestamp=1_700_000_000.0,
+        )
+        self.exchange._order_tracker.start_tracking_order(order)
+        self.exchange._place_order = AsyncMock(return_value=("ex-9", 1_700_000_000.5))
+
+        await self.exchange._place_order_and_process_update(order)
+
+        self.assertEqual(Decimal("1.0"), order.executed_amount_base)
+        self.assertNotIn("ex-9", self.exchange._deferred_order_frames)
+
+    async def test_frames_of_a_finished_order_are_not_held(self):
+        # A repeated terminal frame for an order the tracker has already finished used
+        # to be held, then logged as "Discarding ... never matched a tracked order".
+        self._order(exchange_id="ex-4")
+        self.exchange._order_tracker.stop_tracking_order("x-CS-1")  # finished: only in the cached orders now
+
+        async def repeated_frame():
+            yield self._frame(order_id="ex-4", status="EXECUTED", z="1.0")
+
+        with patch.object(self.exchange, "_iter_user_event_queue", repeated_frame):
+            await self.exchange._user_stream_event_listener()
+        self.assertEqual({}, self.exchange._deferred_order_frames)
+
     # ── Finding 2: double-count against REST fills ────────────────────────────
     async def test_ws_stops_synthesizing_once_rest_returns_real_trades(self):
         # REST trades carry the venue's own trade_id, which can never dedup against
@@ -695,15 +725,16 @@ class CoinswitchReviewFixTests(IsolatedAsyncioWrapperTestCase):
         # so cumulative_fee_paid stayed 0 for every order's whole lifetime and PnL
         # silently understated costs.
         order = self._order(exchange_id="ex-4")
-        fee = self.exchange._synthetic_fill_fee(order, Decimal("1.0"), Decimal("100"))
-        self.assertGreater(fee.percent, Decimal("0"), "fee percent not modelled")
+        expected = self.exchange.estimate_fee_pct(False) * Decimal("1.0") * Decimal("100")
+        self.assertGreater(expected, Decimal("0"), "fee percent not modelled")
+        fee = self.exchange._synthetic_fill_fee(order)
         self.assertEqual("INR", fee.percent_token)
-        self.assertTrue(fee.flat_fees, "no flat fee attached")
-        self.assertGreater(fee.flat_fees[0].amount, Decimal("0"))
+        # Charged once: a flat fee on top of the percent used to count it twice.
+        self.assertEqual(expected, fee.fee_amount_in_token(self.trading_pair, Decimal("100"), Decimal("1.0"), "INR"))
 
         # ...and it reaches the order through the real WS path.
         self.exchange._process_order_frame(self._frame(order_id="ex-4", z="1.0", v="100"))
-        self.assertGreater(order.cumulative_fee_paid("INR"), Decimal("0"))
+        self.assertEqual(expected, order.cumulative_fee_paid("INR"))
 
     # ── Finding 6: partial balance frame must not zero the cache ──────────────
     async def test_balance_frame_without_free_balance_leaves_cache_untouched(self):

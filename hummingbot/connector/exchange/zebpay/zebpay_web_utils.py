@@ -26,6 +26,7 @@ class ZebpayUserAgentRESTPreProcessor(RESTPreProcessorBase):
         request.headers = headers
         return request
 
+
 _connector_proxy_url: Optional[str] = None
 
 
@@ -48,9 +49,7 @@ def resolve_proxy_url(explicit: Optional[str] = "") -> Optional[str]:
     if explicit:
         return explicit
     env_proxy = os.environ.get(CONSTANTS.PROXY_URL_ENV_VAR, "").strip()
-    if env_proxy:
-        return env_proxy
-    return _connector_proxy_url or None
+    return env_proxy or None
 
 
 def _build_connections_factory(proxy_url: Optional[str]):

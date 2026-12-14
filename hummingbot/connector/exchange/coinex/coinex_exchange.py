@@ -451,6 +451,87 @@ class CoinexExchange(ExchangePyBase):
             self.logger().error(f"Error fetching account-wide trade history: {exc}")
             return []
 
+    supports_all_open_orders_without_pair = True
+
+    PENDING_ORDERS_PAGE_SIZE = 100
+
+    async def get_all_open_orders(self, trading_pairs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """
+        Fetches every open order on the exchange for this account, including orders placed
+        outside Hummingbot (e.g. on the CoinEx website).
+
+        When ``trading_pairs`` is empty, the request has no ``market`` and returns open orders
+        across every spot market. When it isn't, only those pairs are read: a pair CoinEx doesn't
+        know is skipped, so the result is empty if it knows none of them.
+
+        Raises if any request fails.
+        """
+        markets: List[Tuple[Optional[str], Optional[str]]] = []
+        for trading_pair in trading_pairs or []:
+            try:
+                markets.append((await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair), trading_pair))
+            except KeyError:
+                if not self.trading_pair_symbol_map_ready():
+                    raise IOError("The CoinEx market list couldn't be read.")
+                self.logger().warning(f"Unknown CoinEx market for {trading_pair}; skipping its open orders.")
+        if not trading_pairs:
+            markets.append((None, None))
+
+        open_orders: List[Dict[str, Any]] = []
+        for symbol, trading_pair in markets:
+            for order in await self._fetch_pending_orders(symbol):
+                pair = trading_pair
+                if pair is None:
+                    try:
+                        pair = await self.trading_pair_associated_to_exchange_symbol(symbol=order.get("market", ""))
+                    except KeyError:
+                        pair = str(order.get("market", ""))
+                open_orders.append({
+                    "exchange_order_id": str(order.get("order_id", "")),
+                    "client_order_id": order.get("client_id") or None,
+                    "trading_pair": pair,
+                    "trade_type": str(order.get("side", "")).upper(),
+                    "order_type": str(order.get("type", "")).upper(),
+                    "price": float(order.get("price") or 0),
+                    "amount": float(order.get("amount") or 0),
+                    "filled_amount": float(order.get("filled_amount") or 0),
+                    "status": str(order.get("status", "open")).upper(),
+                    "created_at": order.get("created_at"),
+                })
+
+        return open_orders
+
+    async def _fetch_pending_orders(self, symbol: Optional[str]) -> List[Dict[str, Any]]:
+        """Reads every page of a market's open orders, or of all spot markets when ``symbol`` is None."""
+        orders: Dict[str, Dict[str, Any]] = {}
+        page_number = 1
+        while True:
+            params: Dict[str, Any] = {
+                "market_type": CONSTANTS.MARKET_TYPE_SPOT,
+                "page": page_number,
+                "limit": self.PENDING_ORDERS_PAGE_SIZE,
+            }
+            if symbol:
+                params["market"] = symbol
+            response = await self._api_get(
+                path_url=CONSTANTS.PENDING_ORDERS_PATH_URL,
+                params=params,
+                is_auth_required=True,
+            )
+            page = _result(response)
+            if not isinstance(page, list):
+                raise IOError(f"Unexpected CoinEx open orders response: {response}")
+            for order in page:
+                orders.setdefault(str(order["order_id"]), order)
+            pagination = response.get("pagination") if isinstance(response, dict) else None
+            if isinstance(pagination, dict) and "has_next" in pagination:
+                has_next = bool(pagination["has_next"])
+            else:
+                has_next = len(page) >= self.PENDING_ORDERS_PAGE_SIZE
+            if not page or not has_next:
+                return list(orders.values())
+            page_number += 1
+
     # ── Balance ────────────────────────────────────────────────────────────────
 
     async def _update_balances(self) -> None:

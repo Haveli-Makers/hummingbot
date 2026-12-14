@@ -50,17 +50,10 @@ def _env_number(name: str, default: float, minimum: float, maximum: Optional[flo
     return min(maximum, value) if maximum is not None else value
 
 
-# Share of each exchange's documented rate limit this script may use. The rest is left for the
-# other schedulers/bots that call the same exchange from the same IP.
 RATE_LIMIT_SHARE_PCT = _env_number("MONTHLY_VOLUME_RATE_LIMIT_SHARE_PCT", 30, minimum=1, maximum=100)
-# Exchanges given a larger share, because the limit set for their candle feed is already conservative.
-# CoinSwitch publishes no limit for candles (only "fair use" per API key); its feed is set to 60/min.
 RATE_LIMIT_SHARE_PCT_BY_CONNECTOR: Dict[str, float] = {"coinswitch": 100}
-# Parallel requests to one exchange, and across all exchanges in a run.
 PER_CONNECTOR_CONCURRENCY = int(_env_number("MONTHLY_VOLUME_PER_CONNECTOR_CONCURRENCY", 3, minimum=1))
 GLOBAL_CONCURRENCY = int(_env_number("MONTHLY_VOLUME_GLOBAL_CONCURRENCY", 12, minimum=1))
-# Hard cap on connector/pair combinations per run, so an unfiltered "all pairs on all exchanges"
-# selection fails fast with a clear message instead of running for hours.
 MAX_PAIRS_PER_RUN = int(_env_number("MONTHLY_VOLUME_MAX_PAIRS", 3000, minimum=1))
 
 PAIR_TIMEOUT_SECONDS = 120
@@ -72,7 +65,6 @@ BACKOFF_BASE_SECONDS = 2.0
 BACKOFF_MAX_SECONDS = 30.0
 RATE_LIMIT_COOLDOWN_BASE_SECONDS = 10.0
 RATE_LIMIT_COOLDOWN_MAX_SECONDS = 120.0
-# Consecutive rate-limit cooldowns on one exchange before the run stops calling it.
 MAX_RATE_LIMIT_STRIKES = 6
 METADATA_CACHE_MAX_ENTRIES = 32
 MAX_FAILURES_IN_RESULT = 200
@@ -89,7 +81,6 @@ class VolumeResult:
     trading_pair: str
     month: Optional[str] = None
     base_volume: Optional[float] = None
-    # None when the exchange does not report quote volume. Never estimated.
     quote_volume: Optional[float] = None
     days_with_data: Optional[int] = None
     days_in_month: Optional[int] = None
@@ -157,9 +148,6 @@ class MonthlyVolumeConfig(BaseClientModel):
     )
 
 
-# Read by the API script runner (hm-api services/script_runner.py): run time allowed, and whether a
-# run is "heavy" (heavy runs share a small concurrency limit). Only pair discovery makes a run heavy;
-# explicit trading pairs are a handful of requests and shouldn't queue behind a large run.
 RUN_TIMEOUT_SECONDS = 3600
 
 
@@ -311,7 +299,7 @@ class _SingleFlightCache:
             shared_error = exc if isinstance(exc, Exception) else _TransientError(
                 "a shared metadata request was cancelled")
             future.set_exception(shared_error)
-            future.exception()  # mark retrieved so asyncio doesn't warn when nobody else was waiting
+            future.exception()  
             raise
         future.set_result(result)
         return result
@@ -350,15 +338,13 @@ class _CachingRestAssistant:
 
 class _QuietRequestContext(AsyncRequestContext):
     """
-    The stock context calls logger().notify() when the limit is reached. notify() builds the full
-    HummingbotApplication (loading and re-saving client config) if none exists, which must not happen
-    inside the API server. The shared throttler reaches its limit by design, so skip that warning
-    for this context only; waiting for capacity is unchanged.
+    A request context that never logs "time to warn again" messages, 
+    because the monthly volume script is expected to run for a long time and the logs would be spammed.
     """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._last_max_cap_warning_ts = float("inf")  # instance attribute: never "time to warn again"
+        self._last_max_cap_warning_ts = float("inf")  
 
 
 class _SharedThrottler(AsyncThrottler):
@@ -404,8 +390,6 @@ class _ConnectorBudget:
             self.throttler = _SharedThrottler(rate_limits=candle.rate_limits,
                                               limits_share_percentage=Decimal(
                                                   str(_rate_limit_share_pct(self.connector))))
-        # Only the throttler is swapped. The factory itself is kept because some feeds configure
-        # proxies, request signing or custom headers on it.
         factory._throttler = self.throttler
 
         try:
@@ -434,7 +418,7 @@ class _ConnectorBudget:
         self.rate_limited_responses += 1
         now = time.monotonic()
         if now < self._cooldown_until:
-            return  # an in-flight request from before the cooldown started; already handled
+            return  
         self.rate_limit_strikes += 1
         delay = min(RATE_LIMIT_COOLDOWN_MAX_SECONDS,
                     RATE_LIMIT_COOLDOWN_BASE_SECONDS * 2 ** (self.rate_limit_strikes - 1))
@@ -452,8 +436,6 @@ class _ConnectorBudget:
             logger.warning(reason)
 
 
-# Errors from runs of this script that the candle feeds would otherwise log with a full traceback,
-# once per failing pair. They are reported in the script result instead.
 _IN_MONTHLY_VOLUME_RUN: ContextVar[bool] = ContextVar("in_monthly_volume_run", default=False)
 
 
@@ -536,9 +518,6 @@ def _plan_targets(connectors: Sequence[str], discovered: Dict[str, List[str]],
                   discovery_errors: Dict[str, str], quote_assets: Sequence[str]) -> Tuple[List[Tuple[str, str]], List[str]]:
     """
     Turns the discovered pairs into (connector, trading_pair) targets filtered by quote asset.
-
-    Exchanges that don't list a requested quote are skipped with a warning naming the quote assets
-    they do list. Raises ValueError with every reason when nothing is left to fetch.
     """
     warnings: List[str] = [f"{connector}: {discovery_errors[connector]}"
                            for connector in connectors if connector in discovery_errors]
@@ -558,7 +537,6 @@ def _plan_targets(connectors: Sequence[str], discovered: Dict[str, List[str]],
         supporting = [c for c in available if quote in quotes_by_connector[c]]
         unsupported = [c for c in available if quote not in quotes_by_connector[c]]
         if not supporting:
-            # 0.75 catches transpositions/extra letters (USTD, USDTT) without "correcting" real assets (INR -> IDR).
             hint = difflib.get_close_matches(quote, sorted(all_quotes), n=1, cutoff=0.75)
             suggestion = f" Did you mean {hint[0]}?" if hint else ""
             problems.append(f"{quote} is not a quote asset on {', '.join(available)}.{suggestion}")
@@ -572,7 +550,6 @@ def _plan_targets(connectors: Sequence[str], discovered: Dict[str, List[str]],
     wanted = set(quote_assets)
     targets = [(c, pair) for c in available for pair in discovered[c] if _quote_of(pair) in wanted]
     if not targets:
-        # Only reachable when no exchange lists any requested quote, so every problem is a "not available" one.
         raise ValueError("No trading pairs match the selected quote asset(s) "
                          f"{', '.join(quote_assets)} on the selected exchange(s):\n- "
                          + "\n- ".join(warnings + problems))
@@ -651,7 +628,6 @@ async def fetch_connector_volumes(connector_name: str, trading_pair: str,
 
         base_volume_sum = float(month_df["volume"].sum())
         quote_col = month_df["quote_asset_volume"]
-        # Exchanges that don't report quote volume return zeros: show it as missing, never estimate it.
         quote_volume = None if (quote_col == 0).all() and base_volume_sum > 0 else float(quote_col.sum())
 
         results.append(VolumeResult(
@@ -853,7 +829,6 @@ def _build_payload(all_results: List[VolumeResult], targets: List[Tuple[str, str
             "duration_seconds": round(duration, 1),
         },
         "warnings": warnings,
-        # Files the API runner attaches to result emails, and deletes once they are sent.
         "artifacts": [csv_path] if csv_path else [],
         "delete_artifacts_after_email": True,
         "rows": [_row(r) for r in ok],
@@ -960,7 +935,6 @@ class MonthlyVolume:
 
         self.months: int = config.months
 
-        # Set by the API runner; returns True when the run's result will be emailed. Only then is a CSV made.
         self.wants_output_files: Callable[[], bool] = lambda: False
 
     async def _resolve_targets(self) -> Tuple[List[Tuple[str, str]], List[str]]:
@@ -1071,7 +1045,6 @@ def main():
         default=1,
         help="Number of most recent full calendar months to fetch (default: 1)",
     )
-    # Appended by the API's process runner; this script always runs once.
     parser.add_argument("--once", action="store_true", help=argparse.SUPPRESS)
 
     args = parser.parse_args()

@@ -49,6 +49,11 @@ class CoindcxExchange(ExchangePyBase):
     # stream, as it couldn't be told apart from the same fill read from REST: REST is read for it the same way.
     STREAM_FILL_REST_ATTEMPTS = 3
     STREAM_FILL_REST_DELAY = 0.5
+    # A trade history read returns at most TRADE_HISTORY_PAGE_SIZE trades, the newest first. An account can make more
+    # trades than that between two reads (while the user stream is up the fill check runs every 2 minutes), so the
+    # older pages are read too, back to the start of the request's window, up to TRADE_HISTORY_MAX_PAGES pages.
+    TRADE_HISTORY_PAGE_SIZE = 100
+    TRADE_HISTORY_MAX_PAGES = 10
     # A failed network check (a REST call every 10 s) makes hummingbot stop and restart all of the connector's
     # networking: both streams, the order books and every polling loop. Through a proxy a single call can fail now and
     # then (28 Nov 2026: three restarts in three minutes), so while connected, a failure is reported only once this many
@@ -848,20 +853,60 @@ class CoindcxExchange(ExchangePyBase):
             fill_timestamp=fill_time or self._time_synchronizer.time(),
         )
 
-    @staticmethod
-    def _trade_history_request(orders: List[InFlightOrder], symbol: Optional[str] = None) -> Dict[str, Any]:
+    @classmethod
+    def _trade_history_request(cls, orders: List[InFlightOrder], symbol: Optional[str] = None) -> Dict[str, Any]:
         """
         A trade history request for these orders' fills: the newest first, from a minute before the oldest of them
         was created. CoinDCX returns the oldest trades first unless asked otherwise, so on an account with many trades
         a plain request never reaches the new ones.
         """
-        request: Dict[str, Any] = {"limit": 100, "sort": "desc"}
+        request: Dict[str, Any] = {"limit": cls.TRADE_HISTORY_PAGE_SIZE, "sort": "desc"}
         created = [order.creation_timestamp for order in orders if order.creation_timestamp]
         if created:
             request["from_timestamp"] = int((min(created) - 60) * 1000)
         if symbol:
             request["symbol"] = symbol
         return request
+
+    async def _trade_history(self, orders: List[InFlightOrder], symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        """
+        The account's trades that can be fills of these orders (see _trade_history_request), the newest first.
+
+        A full page is followed by the next older one, read up to the oldest trade so far (to_timestamp), until a page
+        is short or reaches the window's start; see TRADE_HISTORY_MAX_PAGES. A trade on the edge of two pages is kept
+        once. Without a window start (no order has a creation time) only one page is read.
+        """
+        request = self._trade_history_request(orders, symbol)
+        trades: List[Dict[str, Any]] = []
+        seen_trade_ids = set()
+        for _ in range(self.TRADE_HISTORY_MAX_PAGES):
+            page = await self._api_post(
+                path_url=CONSTANTS.TRADE_HISTORY_ACCOUNT_PATH_URL,
+                data=dict(request),
+                is_auth_required=True
+            )
+            page = page if isinstance(page, list) else []
+            for trade in page:
+                trade_id = str(trade.get("id", ""))
+                if trade_id and trade_id in seen_trade_ids:
+                    continue
+                seen_trade_ids.add(trade_id)
+                trades.append(trade)
+            if len(page) < request["limit"] or "from_timestamp" not in request:
+                return trades
+            times = [coindcx_utils.timestamp_in_seconds(trade.get("timestamp")) for trade in page]
+            if None in times:
+                break
+            oldest_ms = round(min(times) * 1000)
+            if oldest_ms <= request["from_timestamp"]:
+                return trades
+            if "to_timestamp" in request and oldest_ms + 1 >= request["to_timestamp"]:
+                break  # a whole page within one millisecond: the next read would return the same page
+            request["to_timestamp"] = oldest_ms + 1
+        self.logger().warning(
+            f"CoinDCX has more trades{f' of {symbol}' if symbol else ''} since {request['from_timestamp']} (ms) than "
+            f"this check reads ({len(trades)}); fills among the older ones are not read this time.")
+        return trades
 
     async def _sync_after_user_stream_gap(self):
         """
@@ -909,13 +954,9 @@ class CoindcxExchange(ExchangePyBase):
             self._last_trades_poll_coindcx_timestamp = self._time_synchronizer.time()
 
             try:
-                trades = await self._api_post(
-                    path_url=CONSTANTS.TRADE_HISTORY_ACCOUNT_PATH_URL,
-                    data=self._trade_history_request(fillable),
-                    is_auth_required=True
-                )
+                trades = await self._trade_history(fillable)
                 trades_by_order_id: Dict[str, List[Dict[str, Any]]] = {}
-                for trade in trades if isinstance(trades, list) else []:
+                for trade in trades:
                     trades_by_order_id.setdefault(str(trade.get("order_id", "")), []).append(trade)
                 for tracked_order in fillable:
                     for trade in trades_by_order_id.get(tracked_order.exchange_order_id, []):
@@ -938,15 +979,11 @@ class CoindcxExchange(ExchangePyBase):
         """
         try:
             symbol = await self.exchange_symbol_associated_to_pair(trading_pair=order.trading_pair)
-            trades = await self._api_post(
-                path_url=CONSTANTS.TRADE_HISTORY_ACCOUNT_PATH_URL,
-                data=self._trade_history_request([order], symbol),
-                is_auth_required=True
-            )
+            trades = await self._trade_history([order], symbol)
         except Exception as e:
             self.logger().error(f"Error fetching trades for order: {e}")
             return []
-        return [self._trade_update_from_rest(order, trade) for trade in (trades if isinstance(trades, list) else [])
+        return [self._trade_update_from_rest(order, trade) for trade in trades
                 if str(trade.get("order_id", "")) == exchange_order_id]
 
     async def get_all_account_trades(self, start_time: Optional[int] = None,

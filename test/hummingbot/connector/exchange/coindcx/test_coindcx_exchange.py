@@ -773,6 +773,83 @@ async def test_all_trade_updates_for_order_asks_for_recent_trades(monkeypatch):
     assert updates[0].fee.flat_fees[0].amount == Decimal("0.05")
 
 
+def _paged_trade_history(monkeypatch, ex, pages):
+    """Makes the exchange's trade history return each list in `pages` in turn; returns the requests it gets."""
+    requests = []
+
+    async def fake_api_post(path_url=None, data=None, is_auth_required: bool = False, **kwargs):
+        requests.append(data)
+        return pages[min(len(requests), len(pages)) - 1]
+
+    monkeypatch.setattr(ex, "_api_post", fake_api_post)
+    monkeypatch.setattr(CoindcxExchange, "TRADE_HISTORY_PAGE_SIZE", 2)
+    return requests
+
+
+def _history_trade(trade_id, order_id, timestamp_ms):
+    return {"id": trade_id, "order_id": order_id, "price": 100, "quantity": 0.1, "fee_amount": 0, "timestamp": timestamp_ms}
+
+
+@pytest.mark.asyncio
+async def test_fill_poll_reads_older_pages_until_the_window_start(monkeypatch):
+    # More trades than one page since the order was created: its fill is on the second page.
+    ex = CoindcxExchange(coindcx_api_key="k", coindcx_api_secret="s", trading_pairs=["BTC-USDT"], trading_required=False, domain="")
+    ex._set_current_timestamp(1_640_000_000)
+    order = _tracked_coindcx_order(ex, OrderState.OPEN)
+    order.creation_timestamp = 1_639_999_000
+    requests = _paged_trade_history(monkeypatch, ex, [
+        [_history_trade(5, "999", 1_639_999_500_000), _history_trade(4, "999", 1_639_999_400_000)],
+        [_history_trade(4, "999", 1_639_999_400_000), _history_trade(3, "123", 1_639_999_300_000)],  # 4 again: the edge
+        [_history_trade(2, "123", 1_639_999_200_000)],
+    ])
+    updates = []
+    monkeypatch.setattr(ex._order_tracker, "process_trade_update", lambda trade_update: updates.append(trade_update))
+
+    await ex._update_order_fills_from_trades()
+
+    window_start = (1_639_999_000 - 60) * 1000
+    assert [r.get("to_timestamp") for r in requests] == [None, 1_639_999_400_001, 1_639_999_300_001]
+    assert all(r["from_timestamp"] == window_start for r in requests)
+    assert [u.trade_id for u in updates] == ["3", "2"]
+
+
+@pytest.mark.asyncio
+async def test_trade_history_stops_at_the_window_start_and_warns_at_the_page_cap(monkeypatch):
+    ex = CoindcxExchange(coindcx_api_key="k", coindcx_api_secret="s", trading_pairs=["BTC-USDT"], trading_required=False, domain="")
+    order = _tracked_coindcx_order(ex, OrderState.OPEN)
+    order.creation_timestamp = 1_639_999_000
+    window_start = (1_639_999_000 - 60) * 1000
+
+    # A full page that already reaches the window start is the last one.
+    requests = _paged_trade_history(monkeypatch, ex, [
+        [_history_trade(2, "123", 1_639_999_100_000), _history_trade(1, "123", window_start - 1)]])
+    assert len(await ex._trade_history([order])) == 2
+    assert len(requests) == 1
+
+    # Full pages all the way back: reads stop after TRADE_HISTORY_MAX_PAGES, with a warning.
+    pages = [[_history_trade(2 * i + 1, "999", 1_639_999_900_000 - i * 1000),
+              _history_trade(2 * i, "999", 1_639_999_899_000 - i * 1000)] for i in range(20)]
+    requests = _paged_trade_history(monkeypatch, ex, pages)
+    monkeypatch.setattr(CoindcxExchange, "TRADE_HISTORY_MAX_PAGES", 3)
+    warnings = []
+    monkeypatch.setattr(ex.logger(), "warning", lambda message, *args, **kwargs: warnings.append(message))
+    assert len(await ex._trade_history([order])) == 6
+    assert len(requests) == 3
+    assert len(warnings) == 1 and "more trades" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_trade_history_reads_one_page_without_a_window_start(monkeypatch):
+    ex = CoindcxExchange(coindcx_api_key="k", coindcx_api_secret="s", trading_pairs=["BTC-USDT"], trading_required=False, domain="")
+    order = _tracked_coindcx_order(ex, OrderState.OPEN)
+    order.creation_timestamp = 0
+    requests = _paged_trade_history(monkeypatch, ex, [
+        [_history_trade(2, "123", 1_639_999_100_000), _history_trade(1, "123", 1_639_999_000_000)]])
+
+    assert len(await ex._trade_history([order])) == 2
+    assert requests == [{"limit": 2, "sort": "desc"}]
+
+
 def test_order_type_mappings():
     assert CoindcxExchange.coindcx_order_type(OrderType.MARKET) != ""
     assert CoindcxExchange.to_hb_order_type("market_order") == OrderType.MARKET or True

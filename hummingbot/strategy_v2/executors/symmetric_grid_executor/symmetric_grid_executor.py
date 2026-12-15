@@ -90,6 +90,9 @@ class SymmetricGridExecutor(ExecutorBase):
         # amount rounded down to the step); sell what there is when it is at least this share.
         self._base_shortfall_tolerance = Decimal("0.98")
         self._last_position_mode_warning_ts: float = 0
+        # How long a perpetual connector may stay out of one-way mode before the executor stops (see _position_mode_ok)
+        self._position_mode_grace_seconds: float = 60.0
+        self._position_mode_wrong_since: Optional[float] = None
         self._sell_skip_logged: set = set()  # level ids whose "Skipping sell" was already logged
 
         self.total_buy_quote = Decimal("0")
@@ -522,16 +525,36 @@ class SymmetricGridExecutor(ExecutorBase):
         """
         Perpetuals are traded in one-way mode only. In hedge mode the grid's buys and sells would
         open opposite positions that never net off.
+
+        The strategy (v2_with_controllers) switches the connector to the controller's position_mode
+        at start, which can take a moment, so orders just wait at first. If the connector is still
+        not in one-way mode after _position_mode_grace_seconds, the switch failed: the executor
+        stops as FAILED and says so in the app, instead of idling without trading.
         """
         if not self.is_perpetual:
             return True
         position_mode = getattr(self.connectors[self.config.connector_name], "position_mode", None)
         if position_mode == PositionMode.ONEWAY:
+            self._position_mode_wrong_since = None
             return True
         now = self._strategy.current_timestamp
+        mode_name = getattr(position_mode, 'name', position_mode)
+        if self._position_mode_wrong_since is None:
+            self._position_mode_wrong_since = now
+        if now - self._position_mode_wrong_since >= self._position_mode_grace_seconds:
+            if self.status == RunnableStatus.RUNNING:
+                message = (f"SymGrid {self.config.trading_pair}: {self.config.connector_name} is still in {mode_name} "
+                           f"position mode after {self._position_mode_grace_seconds:.0f}s; this grid trades "
+                           f"perpetuals in ONEWAY mode only. Executor stopped.")
+                self.logger().error(message)
+                self._strategy.notify_hb_app_with_timestamp(message)
+                self.close_type = CloseType.FAILED
+                self.cancel_all_orders()
+                self._status = RunnableStatus.SHUTTING_DOWN
+            return False
         if now - self._last_position_mode_warning_ts >= self._price_log_interval:
             self.logger().warning(
-                f"[#{self._seq()}] {self.config.connector_name} is in {getattr(position_mode, 'name', position_mode)} "
+                f"[#{self._seq()}] {self.config.connector_name} is in {mode_name} "
                 f"position mode; this grid trades perpetuals in ONEWAY mode only. Not placing orders."
             )
             self._last_position_mode_warning_ts = now

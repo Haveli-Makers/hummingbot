@@ -1043,6 +1043,58 @@ class TestSymmetricGridReviewFixes(IsolatedAsyncioWrapperTestCase):
         self.assertIsNone(executor.grid_levels[0].buy_order)
         self.assertIsNone(executor.grid_levels[0].sell_order)
 
+    # a connector that never reaches one-way mode stops the executor instead of idling
+    def test_perpetual_stuck_out_of_oneway_mode_stops_as_failed(self):
+        self.connector.position_mode = PositionMode.HEDGE
+        with patch.object(SymmetricGridExecutor, "is_perpetual", new_callable=PropertyMock, return_value=True):
+            executor = self._executor()
+            executor.manage_orders()
+            self.now += 59
+            executor.manage_orders()
+            self.assertEqual(RunnableStatus.RUNNING, executor.status)  # still waiting for the switch
+            self.strategy.notify_hb_app_with_timestamp.assert_not_called()
+
+            self.now += 1
+            executor.manage_orders()
+        self.assertEqual(RunnableStatus.SHUTTING_DOWN, executor.status)
+        self.assertEqual(CloseType.FAILED, executor.close_type)
+        self.strategy.notify_hb_app_with_timestamp.assert_called_once()
+        self.assertIn("HEDGE position mode", self.strategy.notify_hb_app_with_timestamp.call_args[0][0])
+        self.assertIsNone(executor.grid_levels[0].buy_order)
+
+    def test_perpetual_switching_to_oneway_in_time_trades_normally(self):
+        self.connector.position_mode = PositionMode.HEDGE
+        with patch.object(SymmetricGridExecutor, "is_perpetual", new_callable=PropertyMock, return_value=True), \
+                patch.object(SymmetricGridExecutor, "get_available_balance", return_value=Decimal("0")):
+            executor = self._executor()
+            executor.manage_orders()
+            self.now += 30
+            self.connector.position_mode = PositionMode.ONEWAY  # the start-up switch went through
+            executor.manage_orders()
+            self.now += 60
+            executor.manage_orders()
+        self.assertEqual(RunnableStatus.RUNNING, executor.status)
+        self.assertIsNotNone(executor.grid_levels[0].buy_order)
+        self.strategy.notify_hb_app_with_timestamp.assert_not_called()
+
+    # a level only counts as filled once its InFlightOrder is attached, so fill handling never
+    # meets a TrackedOrder without one: not on a tick, a cancel or a failure
+    def test_order_without_in_flight_order_is_never_processed_as_a_fill(self):
+        executor = self._executor()
+        executor.manage_orders()
+        level = executor.grid_levels[0]
+        buy_id, sell_id = level.buy_order.order_id, level.sell_order.order_id
+        self.assertIsNone(level.buy_order.order)
+        self.assertEqual(SymmetricGridOrderState.ORDER_PLACED, level.buy_state)
+
+        executor.process_filled_orders()
+        self._cancel(executor, sell_id)
+        executor.process_order_failed_event(None, MagicMock(), MarketOrderFailureEvent(self.now, buy_id, OrderType.LIMIT))
+
+        self.assertEqual([], executor._filled_orders)
+        self.assertIsNone(level.buy_order)
+        self.assertIsNone(level.sell_order)
+
     # late fill data falls back to the order's own size and price
     def test_fill_fallback_uses_the_orders_own_price_and_amount(self):
         executor = self._executor()
@@ -1215,6 +1267,12 @@ class TestSymmetricGridController(IsolatedAsyncioWrapperTestCase):
                 SymmetricGridConfig(id="c", reference_price=Decimal(value))
         self.assertEqual(Decimal("100"), SymmetricGridConfig(id="c", reference_price=Decimal("100")).reference_price)
         self.assertIsNone(SymmetricGridConfig(id="c").reference_price)
+
+    # the grid trades perpetuals in one-way mode only, so HEDGE is rejected at load
+    def test_hedge_position_mode_is_rejected(self):
+        with self.assertRaises(ValueError):
+            SymmetricGridConfig(id="c", position_mode=PositionMode.HEDGE)
+        self.assertEqual(PositionMode.ONEWAY, SymmetricGridConfig(id="c", position_mode="ONEWAY").position_mode)
 
     # after the kill switch, status says the controller is stopped
     def test_status_says_stopped_after_the_kill_switch(self):

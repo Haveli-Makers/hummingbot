@@ -21,7 +21,9 @@ class SymmetricGridConfig(ControllerConfigBase):
     Once a level fills it alternates sides: after its buy fills it re-places only its sell, and
     after its sell fills only its buy.
 
-    On perpetual connectors the grid needs one-way position mode (position_mode, set at start).
+    On perpetual connectors the grid needs one-way position mode. position_mode only accepts
+    ONEWAY; the strategy (v2_with_controllers) sets it and leverage on the connector at start, and
+    the executor stops as FAILED if the connector still isn't in one-way mode a minute later.
 
     Example with USDT-INR on CoinDCX:
         fair_price = mid_price (or set reference_price)
@@ -87,6 +89,13 @@ class SymmetricGridConfig(ControllerConfigBase):
     def validate_reference_price(cls, v):
         if v is not None and v <= 0:
             raise ValueError("reference_price must be positive (leave it blank to follow the mid price)")
+        return v
+
+    @field_validator('position_mode')
+    @classmethod
+    def validate_position_mode(cls, v):
+        if v != PositionMode.ONEWAY:
+            raise ValueError("position_mode must be ONEWAY: in HEDGE mode the grid's buys and sells never net off")
         return v
 
     @field_validator('spreads', mode='before')

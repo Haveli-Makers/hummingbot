@@ -61,9 +61,9 @@ class FakeBook:
 
 
 def open_order(order_id: str, is_buy: bool, price: str, amount: str, filled: str = "0",
-               client_order_id: str = "haveli-x", pair: str = "ETH-INR") -> OpenOrder:
+               client_order_id: str = "haveli-x", pair: str = "ETH-INR", status: str = "open") -> OpenOrder:
     return OpenOrder(client_order_id=client_order_id, trading_pair=pair, price=Decimal(price),
-                     amount=Decimal(amount), executed_amount=Decimal(filled), status="open",
+                     amount=Decimal(amount), executed_amount=Decimal(filled), status=status,
                      order_type=OrderType.LIMIT, is_buy=is_buy, time=1795675620118, exchange_order_id=order_id)
 
 
@@ -71,6 +71,14 @@ def trade(trade_id: str, at_ms: float, side: str = "buy", price: Any = 175000.0,
           symbol: str = "ETHINR", order_id: Optional[str] = None) -> Dict[str, Any]:
     return {"id": trade_id, "order_id": order_id or f"o{trade_id}", "side": side, "fee_amount": "0.06",
             "quantity": quantity, "price": price, "symbol": symbol, "timestamp": at_ms}
+
+
+def account_fill(trade_id: str, at_ms: int, side: str = "SELL", quote_amount: str = "60.83",
+                 tds: str = "0.61") -> Dict[str, Any]:
+    """A fill as get_account_fills returns it: WazirX's, in Decimals, with the tax it withholds on sells."""
+    return {"trade_id": trade_id, "order_id": f"o{trade_id}", "trading_pair": "ETH-INR", "side": side,
+            "price": Decimal("101.38"), "amount": Decimal("0.6"), "quote_amount": Decimal(quote_amount),
+            "fee": Decimal("0.00"), "fee_asset": "INR", "tds": Decimal(tds), "tds_asset": "INR", "timestamp": at_ms}
 
 
 def order_message(order_id: str, status: str = "open", side: str = "buy", price: float = 170305.2,
@@ -150,6 +158,23 @@ class StreamingConnector(FakeConnector):
     def send(self, kind: str, message: Dict[str, Any]):
         for listener in list(self.listeners):
             listener(kind, message)
+
+
+class CompleteFillsConnector(FakeConnector):
+    """A connector that reads every fill since a time in one call (get_account_fills), as WazirX's does."""
+    name = "wazirx"
+
+    def __init__(self):
+        super().__init__()
+        self.fills: List[Dict[str, Any]] = []
+        self.fills_error: Optional[Exception] = None
+        self.fills_since: List[int] = []
+
+    async def get_account_fills(self, since_ms: int):
+        self.fills_since.append(since_ms)
+        if self.fills_error:
+            raise self.fills_error
+        return [fill for fill in self.fills if fill["timestamp"] >= since_ms]
 
 
 ACCOUNT = {"account": "main", "exchange": "coindcx"}
@@ -235,6 +260,16 @@ class AccountMonitorTests(IsolatedAsyncioWrapperTestCase):
         self.connector.orders.append(open_order("21", True, "9000000", "0.001", pair="BTC-INR"))
         await self.monitor.update()
         self.assertEqual(["11", "12"], [order_id for order_id, _, _ in self.orders()])
+
+    async def test_a_listed_order_is_open_whatever_the_exchange_calls_it(self):
+        self.connector.orders = [open_order("11", True, "173000", "0.0007", status="wait"),  # WazirX's word
+                                 open_order("12", False, "180000", "0.0007", "0.0002", status="wait"),
+                                 open_order("13", True, "160000", "0.0007", status="untriggered"),
+                                 open_order("14", True, "161000", "0.0007", "0.0001", status="PARTIALLY_FILLED")]
+        await self.monitor.update()
+        self.assertEqual([("11", "open", "rest"), ("12", "partially_filled", "rest"), ("13", "untriggered", "rest"),
+                          ("14", "partially_filled", "rest")], self.orders())
+        self.assertEqual(4, self.monitor.last_update["open_orders"])
 
     async def test_an_asset_that_drops_to_zero_gets_one_zero_row(self):
         await self.monitor.update()
@@ -350,6 +385,62 @@ class AccountMonitorTests(IsolatedAsyncioWrapperTestCase):
         self.connector.books["ETH-INR"].asks = []
         self.assertEqual(0, monitor.sample_market())
         self.assertEqual([], self.writer.lines)
+
+
+class AccountMonitorCompleteFillsTests(IsolatedAsyncioWrapperTestCase):
+    """Fills from a connector with get_account_fills (WazirX): every fill since a time, in one call."""
+
+    def setUp(self):
+        super().setUp()
+        self.connector, self.writer = CompleteFillsConnector(), FakeWriter()
+        self.monitor = AccountMonitor(self.connector, "main", self.writer, ["ETH-INR"])
+        self.monitor._fills_since_ms = T0
+
+    def fills(self) -> List[str]:
+        return [tags["trade_id"] for tags, _, _ in self.writer.rows("account_fill")]
+
+    async def test_fills_are_written_as_the_connector_gives_them(self):
+        self.connector.fills = [account_fill("2", T0 + 2000), account_fill("1", T0 + 1000, side="BUY", tds="0.00")]
+
+        result = await self.monitor.update()
+
+        self.assertEqual((True, 2, ""), (result["fills_ok"], result["new_fills"], result["error"]))
+        self.assertEqual([T0 - module.FILL_OVERLAP_MS], self.connector.fills_since)
+        self.assertEqual([], self.connector.trade_starts)  # the page-at-a-time read isn't used
+        fills = self.writer.rows("account_fill")
+        self.assertEqual([("1", "BUY", (T0 + 1000) * 1_000_000), ("2", "SELL", (T0 + 2000) * 1_000_000)],
+                         [(tags["trade_id"], tags["side"], stamp) for tags, _, stamp in fills])  # oldest first
+        self.assertEqual({"account": "main", "exchange": "wazirx", "pair": "ETH-INR", "side": "SELL",
+                          "trade_id": "2"}, fills[1][0])
+        self.assertEqual({"order_id": "o2", "price": 101.38, "amount": 0.6,
+                          "quote_amount": 60.83,  # the exchange's own, not price x amount (60.828)
+                          "fee": 0.0, "fee_asset": "INR", "tds": 0.61, "tds_asset": "INR"}, fills[1][1])
+
+    async def test_each_read_goes_back_a_little_and_writes_only_new_fills(self):
+        self.connector.fills = [account_fill("1", T0 + 120_000)]
+        await self.monitor.update()
+        self.writer.clear()
+
+        # A fill of another pair that landed in an earlier second after that read, and one in the newest second.
+        self.connector.fills += [account_fill("0", T0 + 90_000), account_fill("2", T0 + 120_000)]
+        result = await self.monitor.update()
+        self.assertEqual(2, result["new_fills"])
+        self.assertEqual(["0", "2"], self.fills())
+        self.assertEqual([T0 - module.FILL_OVERLAP_MS, T0 + 120_000 - module.FILL_OVERLAP_MS],
+                         self.connector.fills_since)
+
+        self.writer.clear()
+        result = await self.monitor.update()
+        self.assertEqual((0, []), (result["new_fills"], self.fills()))
+        self.assertEqual(T0 + 120_000 - module.FILL_OVERLAP_MS, self.connector.fills_since[-1])  # never back in time
+
+    async def test_a_failed_fill_read_is_reported(self):
+        self.connector.fills_error = IOError("HTTP status is 400")
+        result = await self.monitor.update()
+        self.assertEqual((False, 0, "fills: HTTP status is 400"),
+                         (result["fills_ok"], result["new_fills"], result["error"]))
+        self.assertTrue(result["balances_ok"] and result["orders_ok"])
+        self.assertEqual(T0, self.monitor._fills_since_ms)
 
 
 class AccountMonitorStreamTests(IsolatedAsyncioWrapperTestCase):
@@ -495,6 +586,76 @@ class AccountMonitorStreamTests(IsolatedAsyncioWrapperTestCase):
         self.monitor.stop()
 
 
+class StreamingCompleteFillsConnector(StreamingConnector, CompleteFillsConnector):
+    """WazirX's connector: an account stream, and a trade history it reads completely (get_account_fills)."""
+
+    async def trading_pair_associated_to_exchange_symbol(self, symbol: str) -> str:
+        return await super().trading_pair_associated_to_exchange_symbol(symbol.upper())  # WazirX's are lowercase
+
+
+def wazirx_order_message(order_id: str, status: str = "open", filled: str = "0.0",
+                         updated_at: int = T0 + 1000) -> Dict[str, Any]:
+    """An order message as WazirxExchange passes an orderUpdate on: no creation time, only the update's."""
+    return {"id": order_id, "client_order_id": "haveli-1", "symbol": "ethinr", "side": "SELL", "type": "limit",
+            "status": status, "price": "175000.0", "quantity": "0.0007", "filled": filled, "avg_price": "0.0",
+            "updated_at": updated_at}
+
+
+class AccountMonitorStreamWithCompleteFillsTests(IsolatedAsyncioWrapperTestCase):
+    """WazirX's stream: orders and balances are written as they come; a trade has the REST read write the fill."""
+
+    def setUp(self):
+        super().setUp()
+        self.connector, self.writer = StreamingCompleteFillsConnector(), FakeWriter()
+        self.connector.orders = []
+        self.monitor = AccountMonitor(self.connector, "main", self.writer, ["ETH-INR"])
+        self.monitor._fills_since_ms = T0
+
+    def orders(self) -> List[Tuple[str, str, int, str]]:
+        """(order_id, status, created_ms, source) of each account_order row written."""
+        return [(fields["order_id"], fields["status"], fields["created_ms"], fields["source"])
+                for _, fields, _ in self.writer.rows("account_order")]
+
+    async def send(self, kind: str, message: Dict[str, Any]):
+        await self.monitor.handle_stream_message(kind, message)
+
+    async def test_a_trade_message_has_the_rest_read_write_the_fill_with_its_tds(self):
+        await self.send("order", wazirx_order_message("26946170"))
+        await self.send("trade", {"trade_id": "17376032", "order_id": "26946170", "client_order_id": "haveli-1",
+                                  "symbol": "ethinr", "side": "SELL", "price": "101.38", "quantity": "0.6",
+                                  "quote_amount": "60.83", "fee": "0.00", "fee_asset": "INR", "maker": True,
+                                  "timestamp": T0 + 2000})
+        self.assertEqual([], self.writer.rows("account_fill"))  # the stream leaves the TDS out
+        self.assertTrue(self.monitor.update_due)
+
+        self.connector.fills = [account_fill("17376032", T0 + 2000)]
+        result = await self.monitor.update()
+
+        self.assertEqual(1, result["new_fills"])
+        [(tags, fields, _)] = self.writer.rows("account_fill")
+        self.assertEqual(("17376032", 0.61), (tags["trade_id"], fields["tds"]))
+        self.assertFalse(self.monitor.update_due)
+
+    async def test_a_new_order_takes_its_creation_time_from_its_first_update_and_keeps_it(self):
+        await self.send("order", wazirx_order_message("1", updated_at=T0 + 1000))
+        await self.send("order", wazirx_order_message("1", "partially_filled", "0.0002", updated_at=T0 + 5000))
+        await self.send("order", wazirx_order_message("1", "cancelled", "0.0002", updated_at=T0 + 9000))
+
+        self.assertEqual([("1", "open", T0 + 1000, "stream"), ("1", "partially_filled", T0 + 1000, "stream"),
+                          ("1", "cancelled", T0 + 1000, "stream")], self.orders())
+
+    async def test_an_order_first_seen_with_fills_gets_its_creation_time_from_rest(self):
+        # Its first update isn't its creation: it was placed before the monitor started, or the stream was away.
+        await self.send("order", wazirx_order_message("2", "partially_filled", "0.0002", updated_at=T0 + 5000))
+        self.connector.orders = [open_order("2", False, "175000", "0.0007", "0.0002", status="wait")]
+
+        await self.monitor.update()
+        await self.monitor.update()  # nothing new: no row
+
+        self.assertEqual([("2", "partially_filled", 0, "stream"), ("2", "partially_filled", 1795675620118, "rest")],
+                         self.orders())
+
+
 class AccountMonitorScriptTests(IsolatedAsyncioWrapperTestCase):
 
     def test_config_checks_the_account_name_and_the_pairs(self):
@@ -566,6 +727,21 @@ class AccountMonitorScriptTests(IsolatedAsyncioWrapperTestCase):
 
         self.assertEqual(2, script._monitor.update.call_count)  # at 1000, then at 1021 for the reconnect
         self.assertIn("Following the account's stream", script.format_status())
+
+    async def test_reads_the_stream_asks_for_start_a_few_seconds_apart(self):
+        from scripts.account_monitor import STREAM_READ_MIN_GAP_S
+        script = self.script(rest_check_interval=60)
+        script._monitor.start.return_value = True
+        script._monitor.uses_stream = True
+        script._monitor.update = AsyncMock()
+
+        def trade_every_second(second):
+            script._monitor.update_due = True  # a WazirX trade each second: its fill is read over REST
+
+        await self.run_ticks(script, 21, on_second=trade_every_second)
+
+        self.assertEqual(5.0, STREAM_READ_MIN_GAP_S)
+        self.assertEqual(5, script._monitor.update.call_count)  # at 1000, 1005, 1010, 1015 and 1020
 
     def test_without_influxdb_settings_it_writes_nothing_and_says_why(self):
         from hummingbot.connector.exchange.coindcx.coindcx_exchange import CoindcxExchange

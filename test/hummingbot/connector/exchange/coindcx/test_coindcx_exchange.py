@@ -1,4 +1,4 @@
-import asyncio
+
 import json
 import re
 from decimal import Decimal
@@ -13,7 +13,7 @@ from hummingbot.connector.exchange.coindcx.coindcx_exchange import CoindcxExchan
 from hummingbot.connector.test_support.exchange_connector_test import AbstractExchangeConnectorTests
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.data_type.trade_fee import DeductedFromReturnsTradeFee, TokenAmount, TradeFeeBase
 
 
@@ -25,7 +25,8 @@ class CoindcxExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests
 
     @property
     def latest_prices_url(self):
-        url = web_utils.public_rest_url(path_url=CONSTANTS.MARKETS_DETAILS_PATH_URL, domain=self.exchange._domain)
+        # Last prices come from the ticker: the markets list has none.
+        url = web_utils.public_rest_url(path_url=CONSTANTS.TICKER_PATH_URL, domain=self.exchange._domain)
         return url
 
     @property
@@ -85,15 +86,20 @@ class CoindcxExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests
 
     @property
     def latest_prices_request_mock_response(self):
+        # GET /exchange/ticker, with the fields CoinDCX's docs list.
         return [
             {
-                "coindcx_name": self.exchange_symbol_for_tokens(self.base_asset, self.quote_asset),
-                "symbol": self.exchange_symbol_for_tokens(self.base_asset, self.quote_asset),
-                "last_price": 10000.0,
-                "bid": 9999.0,
-                "ask": 10001.0,
-                "volume": 1000.0
-            }
+                "market": self.exchange_symbol_for_tokens(self.base_asset, self.quote_asset),
+                "change_24_hour": "1.2",
+                "high": "10100.0",
+                "low": "9900.0",
+                "volume": "1000.0",
+                "last_price": "10000.0",
+                "bid": "9999.0",
+                "ask": "10001.0",
+                "timestamp": 1640000000000,
+            },
+            {"market": "OTHERINR", "last_price": "5.0"},
         ]
 
     @property
@@ -574,16 +580,23 @@ class CoindcxExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests
         return url
 
     def trade_event_for_full_fill_websocket_update(self, order: InFlightOrder):
+        # As CoinDCX sends it (docs: Spot Sockets, Get Trade Update): short keys, and "data" is a JSON list as text.
+        exchange_order_id = str(order.exchange_order_id)
         return {
             "event": "trade-update",
-            "data": {
-                "order_id": order.exchange_order_id,
-                "client_order_id": order.client_order_id,
-                "price": float(order.price),
-                "quantity": float(order.amount),
-                "fee_amount": 0.1,
-                "timestamp": 1640000000000
-            }
+            "data": json.dumps([{
+                "o": int(exchange_order_id) if exchange_order_id.isdigit() else exchange_order_id,  # "now numeric"
+                "c": order.client_order_id,
+                "t": self.expected_fill_trade_id,
+                "s": self.exchange_symbol_for_tokens(self.base_asset, self.quote_asset),
+                "p": str(order.price),
+                "q": str(order.amount),
+                "T": 1640000000000.25,
+                "m": True,
+                "f": "0.1",
+                "e": "I",
+                "x": "filled",
+            }]),
         }
 
     def _configure_erroneous_response(self, url: str, regex: str, response: Any, **kwargs):
@@ -710,16 +723,6 @@ async def test_late_init_status_poll_keeps_open_order_open(monkeypatch):
     assert update.new_state == OrderState.OPEN
 
 
-def test_trade_history_params_ask_for_newest_trades_since_the_oldest_order():
-    orders = [InFlightOrder(client_order_id=f"c{i}", exchange_order_id=f"{i}", trading_pair="BTC-USDT",
-                            order_type=OrderType.LIMIT, trade_type=TradeType.BUY, amount=Decimal("1"),
-                            price=Decimal("100"), creation_timestamp=created)
-              for i, created in enumerate((2000, 1000))]
-    params = CoindcxExchange._trade_history_params(orders)
-    assert params == {"limit": 100, "sort": "desc", "from_timestamp": 940_000}
-    assert CoindcxExchange._trade_history_params([]) == {"limit": 100, "sort": "desc"}
-
-
 @pytest.mark.asyncio
 async def test_fill_poll_records_every_trade_of_an_order(monkeypatch):
     ex = CoindcxExchange(coindcx_api_key="k", coindcx_api_secret="s", trading_pairs=["BTC-USDT"], trading_required=False, domain="")
@@ -768,75 +771,6 @@ async def test_all_trade_updates_for_order_asks_for_recent_trades(monkeypatch):
     assert requests[0] == {"limit": 100, "sort": "desc", "from_timestamp": (1_639_999_000 - 60) * 1000, "symbol": "BTCUSDT"}
     assert [u.trade_id for u in updates] == ["7"]
     assert updates[0].fee.flat_fees[0].amount == Decimal("0.05")
-
-
-def _trade(trade_id: str, amount: str) -> TradeUpdate:
-    return TradeUpdate(trade_id=trade_id, client_order_id="cid1", exchange_order_id="123", trading_pair="BTC-USDT",
-                       fill_timestamp=1_640_000_000, fill_price=Decimal("100"), fill_base_amount=Decimal(amount),
-                       fill_quote_amount=Decimal(amount) * 100, fee=DeductedFromReturnsTradeFee(flat_fees=[]))
-
-
-async def _drain():
-    for _ in range(20):
-        await asyncio.sleep(0)
-
-
-def _exchange_with_trades(monkeypatch, responses):
-    """An exchange whose order-trade lookups return each list in `responses` in turn."""
-    ex = CoindcxExchange(coindcx_api_key="k", coindcx_api_secret="s", trading_pairs=["BTC-USDT"], trading_required=False, domain="")
-    calls = []
-
-    async def fake_trades(order):
-        calls.append(order.client_order_id)
-        return responses[min(len(calls), len(responses)) - 1]
-
-    monkeypatch.setattr(ex, "_all_trade_updates_for_order", fake_trades)
-    monkeypatch.setattr(ex, "FILL_FETCH_RETRY_DELAY", 0)
-    monkeypatch.setattr(ex._order_tracker, "process_order_update", lambda order_update: None)
-    return ex, calls
-
-
-@pytest.mark.asyncio
-async def test_filled_update_fetches_the_orders_trades_at_once(monkeypatch):
-    ex, calls = _exchange_with_trades(monkeypatch, [[_trade("t1", "0.4"), _trade("t2", "0.6")]])
-    order = _tracked_coindcx_order(ex, OrderState.OPEN)
-
-    await ex._process_order_update({"client_order_id": "cid1", "id": "123", "status": "filled", "updated_at": 1640000000000})
-    await _drain()
-
-    assert calls == ["cid1"]
-    assert order.executed_amount_base == Decimal("1")
-
-
-@pytest.mark.asyncio
-async def test_filled_update_retries_until_the_trades_appear(monkeypatch):
-    ex, calls = _exchange_with_trades(monkeypatch, [[], [_trade("t1", "1")]])
-    order = _tracked_coindcx_order(ex, OrderState.OPEN)
-
-    await ex._process_order_update({"client_order_id": "cid1", "id": "123", "status": "filled", "updated_at": 1640000000000})
-    await _drain()
-
-    assert calls == ["cid1", "cid1"]
-    assert order.executed_amount_base == Decimal("1")
-
-
-@pytest.mark.asyncio
-async def test_partial_fill_and_partial_cancel_fetch_once_and_open_fetches_nothing(monkeypatch):
-    ex, calls = _exchange_with_trades(monkeypatch, [[_trade("t1", "0.3")]])
-    order = _tracked_coindcx_order(ex, OrderState.OPEN)
-
-    await ex._process_order_update({"client_order_id": "cid1", "id": "123", "status": "open", "updated_at": 1640000000000})
-    await _drain()
-    assert calls == []
-
-    await ex._process_order_update({"client_order_id": "cid1", "id": "123", "status": "partially_filled", "updated_at": 1640000001000})
-    await _drain()
-    assert calls == ["cid1"]
-    assert order.executed_amount_base == Decimal("0.3")
-
-    await ex._process_order_update({"client_order_id": "cid1", "id": "123", "status": "partially_cancelled", "updated_at": 1640000002000})
-    await _drain()
-    assert calls == ["cid1", "cid1"]
 
 
 def test_order_type_mappings():

@@ -4,6 +4,11 @@ from hummingbot.core.api_throttler.data_types import LinkedLimitWeightPair, Rate
 
 REST_URL = "https://sapi.zebpay.com"
 
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
 HEALTH_CHECK_ENDPOINT = "/api/v2/system/status"
 CANDLES_ENDPOINT = "/api/v2/market/klines"
 
@@ -22,6 +27,9 @@ NATIVE_INTERVALS = ["1d", "4h", "1h", "15m", "5m", "1m"]
 MAX_RESULTS_PER_CANDLESTICK_REST_REQUEST = 1000
 
 POLL_INTERVAL = 5.0
+
+CONNECTION_RETRIES = 2
+RETRY_BASE_DELAY = 1.0
 
 RATE_LIMITS = [
     RateLimit(limit_id="PUBLIC", limit=1200, time_interval=60),

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -256,6 +257,87 @@ class AjaibExchange(ExchangePyBase):
                     "askPrice": str(price),
                     "lastPrice": str(price),
                 })
+
+        return results
+
+    async def get_all_24h_volume_tickers(self, trading_pairs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """
+        Used by the volume-oracle source. Returns a list of
+        ``{symbol, volume, quoteVolume, lastPrice}`` dicts covering the last 24h.
+
+        The Open API has no 24h ticker endpoint, so the figures are summed from
+        ``/v1/klines`` candles: one signed request per symbol. ``volume`` is in
+        the base asset (the only volume the klines carry); ``quoteVolume`` is
+        approximated as sum(volume * typical price) per candle, the usual VWAP
+        approximation. 15m candles keep the window within 15 minutes of 24h.
+        """
+        if not self._keys_configured:
+            self.logger().warning("Ajaib API keys not configured. Cannot fetch 24h volumes.")
+            return []
+
+        exchange_info = await self._make_trading_pairs_request()
+        symbols = [s["symbol"] for s in exchange_info.get("symbols", [])
+                   if ajaib_utils.is_exchange_information_valid(s)]
+
+        if trading_pairs:
+            requested = set()
+            for trading_pair in trading_pairs:
+                try:
+                    requested.add(await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair))
+                except KeyError:
+                    continue
+            symbols = [s for s in symbols if s in requested]
+
+        window_end_ms = int(time.time() * 1e3)
+        window_start_ms = window_end_ms - CONSTANTS.VOLUME_WINDOW_MS
+
+        responses = await asyncio.gather(
+            *[self._api_get(
+                path_url=CONSTANTS.KLINES_PATH_URL,
+                params={"symbol": symbol,
+                        "interval": CONSTANTS.VOLUME_KLINE_INTERVAL,
+                        "startTime": window_start_ms,
+                        "limit": CONSTANTS.VOLUME_KLINE_LIMIT},
+                is_auth_required=True)
+              for symbol in symbols],
+            return_exceptions=True)
+
+        results: List[Dict[str, Any]] = []
+        failed = []
+        for symbol, klines in zip(symbols, responses):
+            if isinstance(klines, Exception) or not isinstance(klines, list):
+                failed.append(symbol)
+                continue
+
+            base_volume = Decimal("0")
+            quote_volume = Decimal("0")
+            last_price = Decimal("0")
+            last_open_time = -1
+            for kline in klines:
+                # [openTime, open, high, low, close, volume, closeTime]
+                try:
+                    open_time, close_time = int(kline[0]), int(kline[6])
+                    high, low, close, volume = (Decimal(str(kline[i])) for i in (2, 3, 4, 5))
+                except (IndexError, TypeError, ValueError, InvalidOperation):
+                    continue
+                if close_time <= window_start_ms:
+                    continue
+                base_volume += volume
+                quote_volume += volume * (high + low + close) / Decimal("3")
+                if open_time > last_open_time:
+                    last_open_time, last_price = open_time, close
+
+            results.append({
+                "symbol": symbol,
+                "volume": str(base_volume),
+                "quoteVolume": str(quote_volume),
+                "lastPrice": str(last_price),
+            })
+
+        if failed:
+            self.logger().warning(
+                f"Failed to fetch 24h klines for {len(failed)} of {len(symbols)} Ajaib symbols: "
+                f"{', '.join(failed[:10])}{' ...' if len(failed) > 10 else ''}")
 
         return results
 
@@ -608,6 +690,92 @@ class AjaibExchange(ExchangePyBase):
                 self.logger().error(f"Error fetching trades for order {order.client_order_id}: {e}")
 
         return trade_updates
+
+    supports_all_open_orders_without_pair = True
+
+    OPEN_ORDER_STATUSES = frozenset({"NEW", "OPEN", "PARTIALLY_FILLED"})
+    ALL_ORDERS_PAGE_SIZE = 1000  # the API's maximum
+
+    async def get_all_open_orders(self, trading_pairs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """
+        Fetches every open order on the exchange for this account, including orders placed
+        outside Hummingbot (e.g. in the Ajaib app).
+
+        When ``trading_pairs`` is given, the per-symbol open-orders endpoint is used. That endpoint
+        rejects requests without a symbol, so when ``trading_pairs`` is empty the order history
+        (``/v1/order/all``, where symbol is optional) is paged back to its start and filtered to
+        open statuses.
+
+        Raises if any request fails, so an empty list always means there are no open orders.
+        """
+        open_orders: List[Dict[str, Any]] = []
+
+        def _append(order, trading_pair):
+            open_orders.append({
+                "exchange_order_id": str(order.get("orderId", "")),
+                "client_order_id": order.get("clientOrderId") or None,
+                "trading_pair": trading_pair,
+                "trade_type": str(order.get("side", "")).upper(),
+                "order_type": str(order.get("type", "")).upper(),
+                "price": float(order.get("price") or 0),
+                "amount": float(order.get("origQty") or 0),
+                "filled_amount": float(order.get("executedQty") or 0),
+                "status": str(order.get("status", "NEW")).upper(),
+                "created_at": order.get("time") or order.get("workingTime"),
+            })
+
+        if trading_pairs:
+            for trading_pair in trading_pairs:
+                symbol = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
+                response = await self._api_get(
+                    path_url=CONSTANTS.OPEN_ORDERS_PATH_URL,
+                    params={"symbol": symbol},
+                    is_auth_required=True,
+                )
+                if not isinstance(response, list):
+                    raise IOError(f"Unexpected Ajaib open orders response for {trading_pair}: {response}")
+                for order in response:
+                    _append(order, trading_pair)
+            return open_orders
+
+        for order in await self._fetch_order_history():
+            if str(order.get("status", "")).upper() not in self.OPEN_ORDER_STATUSES:
+                continue
+            raw_symbol = str(order.get("symbol", ""))
+            try:
+                trading_pair = await self.trading_pair_associated_to_exchange_symbol(symbol=raw_symbol)
+            except KeyError:
+                trading_pair = raw_symbol
+            _append(order, trading_pair)
+        return open_orders
+
+    async def _fetch_order_history(self) -> List[Dict[str, Any]]:
+        """
+        Reads the whole order history of the account. The endpoint has no page parameter, so each
+        page ends at the oldest order time of the previous one, and orders repeated at the boundary
+        are dropped by id.
+        """
+        orders: Dict[str, Dict[str, Any]] = {}
+        end_time: Optional[int] = None
+        while True:
+            params: Dict[str, Any] = {"limit": self.ALL_ORDERS_PAGE_SIZE}
+            if end_time is not None:
+                params["endTime"] = end_time
+            page = await self._api_get(
+                path_url=CONSTANTS.ALL_ORDERS_PATH_URL,
+                params=params,
+                is_auth_required=True,
+            )
+            if not isinstance(page, list):
+                raise IOError(f"Unexpected Ajaib order history response: {page}")
+            known = len(orders)
+            for order in page:
+                orders.setdefault(str(order["orderId"]), order)
+            if len(page) < self.ALL_ORDERS_PAGE_SIZE:
+                return list(orders.values())
+            if len(orders) == known:
+                raise IOError("Ajaib order history can't be paged further; open orders may be missing.")
+            end_time = min(int(order["time"]) for order in page)
 
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
         symbol = await self.exchange_symbol_associated_to_pair(trading_pair=tracked_order.trading_pair)

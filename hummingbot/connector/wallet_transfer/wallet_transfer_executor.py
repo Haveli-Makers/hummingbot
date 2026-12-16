@@ -5,6 +5,9 @@ import uuid
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
+import aiohttp
+import aiohttp_socks
+
 from hummingbot.connector.wallet_transfer.wallet_transfer_data_types import (
     TransferOutcomeUnknownError,
     TransferRejectedError,
@@ -19,6 +22,19 @@ from hummingbot.core.utils.async_utils import safe_ensure_future
 
 # Both the shared RESTAssistant and the WazirX client put the status into their error text this way.
 _HTTP_STATUS_PATTERN = re.compile(r"HTTP status is (\d{3})")
+# Raised while the connection is opened (DNS, TCP, TLS, or the proxy handshake), before any request
+# bytes are written, so the exchange cannot have received the request. aiohttp-socks raises its own
+# proxy errors, which aiohttp does not wrap.
+_CONNECTION_NOT_OPENED_ERRORS = (
+    aiohttp.ClientConnectorError,
+    aiohttp.ClientHttpProxyError,
+    aiohttp.ConnectionTimeoutError,
+    aiohttp_socks.ProxyConnectionError,
+    aiohttp_socks.ProxyError,
+    aiohttp_socks.ProxyTimeoutError,
+)
+# A 408 means the server gave up waiting on the request, so it may still have acted on it.
+_AMBIGUOUS_CLIENT_ERROR_STATUSES = frozenset({408})
 
 
 class WalletTransferExecutorMixin:
@@ -238,10 +254,15 @@ class WalletTransferExecutorMixin:
                 # Withdrawal accepted but not yet settled - confirm asynchronously.
                 safe_ensure_future(self._transfer_status_polling_loop(transfer.client_transfer_id))
         except asyncio.CancelledError:
+            # Close the transfer out either way, so it never stays pending with no event.
             if transfer.request_sent:
-                # Cancelled mid-flight: the request may still execute, so don't leave it pending.
+                # Cancelled mid-flight: the request may still execute.
                 self._record_transfer_outcome(
                     transfer, TransferState.UNKNOWN, "Cancelled after the request was sent.", "CancelledError"
+                )
+            else:
+                self._record_transfer_outcome(
+                    transfer, TransferState.FAILED, "Cancelled before the request was sent.", "CancelledError"
                 )
             raise
         except Exception as exception:
@@ -254,7 +275,7 @@ class WalletTransferExecutorMixin:
                     app_warning_msg=f"{transfer.transfer_type.value} transfer {transfer.client_transfer_id} on "
                                     f"{self.name} may have gone through. Check the exchange before retrying.",
                 )
-            elif not transfer.request_sent:
+            elif not transfer.request_sent or self._is_error_before_sending(exception):
                 self.logger().network(
                     f"{transfer.transfer_type.value} transfer ({transfer.client_transfer_id}) was not sent to "
                     f"{self.name}: {exception}",
@@ -290,18 +311,29 @@ class WalletTransferExecutorMixin:
     @classmethod
     def _classify_transfer_error(cls, transfer: WalletTransfer, exception: Exception) -> TransferState:
         """
-        FAILED only when the funds definitely did not move: the request was never sent, or the
-        exchange answered and refused it. Anything else after sending -- a timeout, a dropped
-        connection, a 5xx, a response that cannot be read -- may have executed, so it is UNKNOWN.
+        FAILED only when the funds definitely did not move: the request was never sent, the
+        connection to the exchange was never opened, or the exchange answered and refused it.
+        Anything else after sending -- a timeout, a dropped connection, a 5xx or 408, a response
+        that cannot be read -- may have executed, so it is UNKNOWN.
         """
         if isinstance(exception, TransferOutcomeUnknownError):
             return TransferState.UNKNOWN
         if isinstance(exception, TransferRejectedError) or not transfer.request_sent:
             return TransferState.FAILED
+        if cls._is_error_before_sending(exception):
+            return TransferState.FAILED
         status = cls._http_status_of(exception)
-        if status is not None and 400 <= status < 500:
+        if status is not None and 400 <= status < 500 and status not in _AMBIGUOUS_CLIENT_ERROR_STATUSES:
             return TransferState.FAILED  # the exchange answered with a client error: not executed
         return TransferState.UNKNOWN
+
+    @classmethod
+    def _is_error_before_sending(cls, exception: Exception) -> bool:
+        """
+        True for an error raised before any request bytes went out, even though ``request_sent`` was
+        already set. Connectors that can refuse a request locally (e.g. during a rate-limit pause) extend it.
+        """
+        return isinstance(exception, _CONNECTION_NOT_OPENED_ERRORS)
 
     @staticmethod
     def _http_status_of(exception: Exception) -> Optional[int]:

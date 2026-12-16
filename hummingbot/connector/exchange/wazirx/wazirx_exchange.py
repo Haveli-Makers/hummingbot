@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -18,7 +19,7 @@ from hummingbot.connector.exchange.wazirx import (
     wazirx_utils,
     wazirx_web_utils as web_utils,
 )
-from hummingbot.connector.exchange.wazirx.wazirx_api_key_pool import WazirxApiKeyPool
+from hummingbot.connector.exchange.wazirx.wazirx_api_key_pool import WazirxApiKeyPool, WazirxRequestNotSentError
 from hummingbot.connector.exchange.wazirx.wazirx_api_order_book_data_source import WazirxAPIOrderBookDataSource
 from hummingbot.connector.exchange.wazirx.wazirx_api_user_stream_data_source import WazirxAPIUserStreamDataSource
 from hummingbot.connector.exchange.wazirx.wazirx_auth import WazirxAuth, WazirxTimestampSequence
@@ -89,8 +90,8 @@ class WazirxExchange(WalletTransferExecutorMixin, ExchangePyBase):
     supports_withdrawal = True
     supports_deposit_address = True
     requires_whitelisted_address = True
-    # The withdraw-history endpoint is heavily rate limited (429 / 2136) and `_wazirx_request` is
-    # not throttled, so poll withdrawal status conservatively. ERC20 settles in minutes anyway.
+    # The withdraw-history endpoint is heavily rate limited (429 / 2136), so poll withdrawal status
+    # conservatively. ERC20 settles in minutes anyway.
     TRANSFER_STATUS_POLL_INTERVAL = 30.0
 
     def __init__(self,
@@ -286,54 +287,20 @@ class WazirxExchange(WalletTransferExecutorMixin, ExchangePyBase):
         is_auth_required: bool = False,
         auth: Optional[WazirxAuth] = None,
         params_in_query: bool = False,
+        key_index: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
-        Make an authenticated or unauthenticated request to the WazirX API.
-
-        :param auth: authenticator to sign the request with; defaults to the connector's own
-            credentials. Pass the master authenticator for sub-account/master transfers.
-        :param params_in_query: when True, signed params are sent in the URL query string instead
-            of the request body. WazirX validates the signature against the query string exactly as
-            received, so the URL must be sent verbatim (``encoded=True``) to keep percent-encoded
-            values such as ``%2B`` (a ``+`` in a sub-account email) intact. Required for the
-            sub-account fund-transfer endpoint, which rejects body-form params with
-            "Signature is incorrect" (code 2005).
+        Make an authenticated or unauthenticated request to the WazirX API. Every signed request goes
+        through :meth:`_signed_request`; see it for ``auth``, ``params_in_query`` and ``key_index``.
         """
         params = params or {}
-        if is_auth_required and auth is None and not params_in_query:
-            # Everything signed with the trading keys goes through the key pool. Wallet transfers
-            # sign with the master account, or need the params in the query string, below.
-            return await self._signed_request(method=method.upper(), path=path, params=params)
+        if is_auth_required:
+            return await self._signed_request(
+                method=method.upper(), path=path, params=params,
+                key_index=key_index, auth=auth, params_in_query=params_in_query)
 
         url = f"{CONSTANTS.REST_URL}{path}"
         async with aiohttp.ClientSession() as session:
-            if is_auth_required:
-                auth: WazirxAuth = auth or self._auth
-                _, query_string = await auth.add_auth_params(params)
-                headers = auth.get_headers()
-                method_upper = method.upper()
-
-                # GET always carries params in the (verbatim-encoded) query string.
-                if method_upper == "GET" or params_in_query:
-                    signed_url = URL(f"{url}?{query_string}", encoded=True)
-                    if method_upper == "GET":
-                        request_ctx = session.get(signed_url, headers=headers)
-                    elif method_upper == "POST":
-                        request_ctx = session.post(signed_url, headers=headers)
-                    elif method_upper == "DELETE":
-                        request_ctx = session.delete(signed_url, headers=headers)
-                    else:
-                        raise ValueError(f"Unsupported HTTP method: {method}")
-                    async with request_ctx as response:
-                        return await self._handle_response(response, method, url)
-                elif method_upper == "POST":
-                    async with session.post(url, data=query_string, headers=headers) as response:
-                        return await self._handle_response(response, method, url)
-                elif method_upper == "DELETE":
-                    async with session.delete(url, data=query_string, headers=headers) as response:
-                        return await self._handle_response(response, method, url)
-                else:
-                    raise ValueError(f"Unsupported HTTP method: {method}")
             headers = {}
             if method.upper() == "GET":
                 async with session.get(url, params=params, headers=headers) as response:
@@ -351,6 +318,8 @@ class WazirxExchange(WalletTransferExecutorMixin, ExchangePyBase):
         path: str,
         params: Dict[str, Any],
         key_index: Optional[int] = None,
+        auth: Optional[WazirxAuth] = None,
+        params_in_query: bool = False,
     ) -> Any:
         """
         Sends a signed request with the next API key that has room on this endpoint.
@@ -358,45 +327,57 @@ class WazirxExchange(WalletTransferExecutorMixin, ExchangePyBase):
         moves it to another key, or waits out the rest when there is only one. A key WazirX refuses
         is taken out of rotation and the request moves on. On 418 signed requests pause; on error
         2098 the clock is resynced and the request retried once. ``key_index`` pins one key, with no retries.
+        ``auth`` signs with a key outside the pool (the master account's, for wallet transfers): it is
+        paced by the throttler, never rotated or dropped, and not retried on 429.
+        ``params_in_query`` sends a POST or DELETE's signed params in the URL instead of the body.
         """
         url = f"{CONSTANTS.REST_URL}{path}"
         limit_id = CONSTANTS.ORDER_LIMIT_IDS.get((method, path), path)
+        pinned = key_index is not None or auth is not None
         rate_limit_retried = False
         clock_resynced = False
         while True:
-            index = await self._key_pool.acquire(limit_id, index=key_index)
-            auth = self._key_pool.auth(index)
-            sent_at = time.monotonic()
-            status, retry_after, payload = await self._send_signed_request(
-                auth=auth, method=method, url=url, params=params)
-            key_label = self._key_pool.label(index)
+            if auth is None:
+                index = await self._key_pool.acquire(limit_id, index=key_index)
+                request_auth, key_label = self._key_pool.auth(index), f"API {self._key_pool.label(index)}"
+                pacing = contextlib.nullcontext()
+            else:
+                self._key_pool.raise_if_paused()
+                index, request_auth, key_label = None, auth, "master API key"
+                pacing = self._throttler.execute_task(limit_id=limit_id)  # the pool does not pace this key
+            async with pacing:
+                sent_at = time.monotonic()
+                status, retry_after, payload = await self._send_signed_request(
+                    auth=request_auth, method=method, url=url, params=params, params_in_query=params_in_query)
             if self.logger().isEnabledFor(logging.DEBUG):
                 order_id = params.get("orderId") or (
                     payload.get("id") if status < 400 and isinstance(payload, dict) else None)
                 order_note = f" order {order_id}" if order_id else ""
                 self.logger().debug(
-                    f"WazirX {method} {path}{order_note} used API {key_label} ({auth.api_key[:4]}...): HTTP {status}")
+                    f"WazirX {method} {path}{order_note} used {key_label} ({request_auth.api_key[:4]}...): "
+                    f"HTTP {status}")
             if status < 400:
                 return payload
 
             error = WazirxAPIError(
-                f"Error executing request {method} {url} with WazirX API {key_label}. "
+                f"Error executing request {method} {url} with WazirX {key_label}. "
                 f"HTTP status is {status}. Error: {payload}",
                 status=status,
                 code=self._error_code(payload),
             )
             if status == CONSTANTS.RATE_LIMITED_HTTP_STATUS:
-                self._key_pool.rest(
-                    index, limit_id, self._retry_after_seconds(retry_after, CONSTANTS.DEFAULT_RATE_LIMIT_COOLDOWN))
-                if key_index is None and not rate_limit_retried:
+                if index is not None:
+                    self._key_pool.rest(
+                        index, limit_id, self._retry_after_seconds(retry_after, CONSTANTS.DEFAULT_RATE_LIMIT_COOLDOWN))
+                if not pinned and not rate_limit_retried:
                     rate_limit_retried = True
-                    self.logger().warning(f"WazirX rate-limited API {key_label} on {limit_id}; retrying.")
+                    self.logger().warning(f"WazirX rate-limited {key_label} on {limit_id}; retrying.")
                     continue
             elif status == CONSTANTS.IP_BANNED_HTTP_STATUS:
                 pause = self._retry_after_seconds(retry_after, CONSTANTS.DEFAULT_IP_BAN_COOLDOWN)
                 self._key_pool.pause(pause)
                 self.logger().error(f"WazirX banned this IP (HTTP 418). Signed requests are paused for {pause:.0f}s.")
-            elif key_index is None and self._is_api_key_rejected(error) and self._drop_key(index, error):
+            elif not pinned and self._is_api_key_rejected(error) and self._drop_key(index, error):
                 continue
             elif not clock_resynced and self._is_request_exception_related_to_time_synchronizer(error):
                 clock_resynced = True
@@ -410,15 +391,19 @@ class WazirxExchange(WalletTransferExecutorMixin, ExchangePyBase):
         method: str,
         url: str,
         params: Dict[str, Any],
+        params_in_query: bool = False,
     ) -> Tuple[int, Optional[str], Any]:
         """Returns the HTTP status, the Retry-After header, and the JSON body (raw text on error)."""
         if method not in ("GET", "POST", "DELETE"):
             raise ValueError(f"Unsupported HTTP method: {method}")
         _, query_string = await auth.add_auth_params(params)
+        in_url = method == "GET" or params_in_query
         request = RESTRequest(
             method=RESTMethod[method],
-            url=f"{url}?{query_string}" if method == "GET" else url,
-            data=None if method == "GET" else query_string,
+            # Sent verbatim: WazirX checks the signature against the query string as received, and
+            # requoting would decode values such as %40 in an email.
+            url=URL(f"{url}?{query_string}", encoded=True) if in_url else url,
+            data=None if in_url else query_string,
             headers=auth.get_headers(),
         )
         # Shared HTTP session, no throttling here: the key pool already paced this request.
@@ -553,6 +538,10 @@ class WazirxExchange(WalletTransferExecutorMixin, ExchangePyBase):
                 "transfers. Configure wazirx_master_api_key and wazirx_master_api_secret."
             )
 
+    @classmethod
+    def _is_error_before_sending(cls, exception: Exception) -> bool:
+        return isinstance(exception, WazirxRequestNotSentError) or super()._is_error_before_sending(exception)
+
     async def _resolve_internal_transfer_accounts(self, transfer: WalletTransfer) -> None:
         """
         WazirX identifies accounts by email. The sub-account email always comes from the caller;
@@ -638,10 +627,20 @@ class WazirxExchange(WalletTransferExecutorMixin, ExchangePyBase):
     # from the sub-account/master transfers above: they settle on-chain, so they are reported as
     # SUBMITTED and confirmed later via the withdraw-history poll.
     # ------------------------------------------------------------------
+    @property
+    def _withdrawal_key_index(self) -> int:
+        """
+        Withdrawals and their lookups sign with the first key still in rotation, never rotating: a key
+        refused for lacking the withdraw permission must not drop out of trading rotation, and a
+        withdrawal must never be retried on another key.
+        """
+        return self._key_pool.active_indexes[0]
+
     async def get_coins_info(self) -> Any:
         """GET /sapi/v1/coins - deposit/withdraw metadata per coin, including ``networkList``."""
         return await self._wazirx_request(
             method="GET", path=CONSTANTS.COINS_PATH_URL, is_auth_required=True,
+            key_index=self._withdrawal_key_index,
         )
 
     async def get_address_book(self, coin: str, **query_params: Any) -> Any:
@@ -654,14 +653,14 @@ class WazirxExchange(WalletTransferExecutorMixin, ExchangePyBase):
         params = {"coin": coin.lower(), **query_params}
         return await self._wazirx_request(
             method="GET", path=CONSTANTS.CRYPTO_WITHDRAW_ADDRESS_BOOK_PATH_URL,
-            params=params, is_auth_required=True,
+            params=params, is_auth_required=True, key_index=self._withdrawal_key_index,
         )
 
     async def get_withdraw_history(self, **query_params: Any) -> Any:
         """GET /sapi/v1/crypto/withdraws - withdrawal records (filterable by ``withdrawOrderId``)."""
         return await self._wazirx_request(
             method="GET", path=CONSTANTS.CRYPTO_WITHDRAWS_PATH_URL,
-            params=dict(query_params), is_auth_required=True,
+            params=dict(query_params), is_auth_required=True, key_index=self._withdrawal_key_index,
         )
 
     async def _request_deposit_address(self, asset: str, network: Optional[str] = None) -> Dict[str, Any]:
@@ -671,6 +670,7 @@ class WazirxExchange(WalletTransferExecutorMixin, ExchangePyBase):
         return await self._wazirx_request(
             method="GET", path=CONSTANTS.CRYPTO_DEPOSITS_ADDRESS_PATH_URL,
             params={"coin": asset.lower(), "network": network}, is_auth_required=True,
+            key_index=self._withdrawal_key_index,
         )
 
     async def _resolve_address_book_entry(self, coin: str, address_book_id: str) -> Dict[str, Any]:
@@ -862,6 +862,7 @@ class WazirxExchange(WalletTransferExecutorMixin, ExchangePyBase):
             params=params,
             is_auth_required=True,
             params_in_query=True,
+            key_index=self._withdrawal_key_index,
         )
 
         # A 2xx without the withdrawal id cannot be read as accepted OR refused (refusals arrive as
@@ -888,9 +889,9 @@ class WazirxExchange(WalletTransferExecutorMixin, ExchangePyBase):
         publishing the numeric mapping, so both the numeric and string forms are matched and
         anything unrecognised is treated as still pending.
 
-        The withdraw-history endpoint is aggressively rate limited (429 / code 2136) and
-        ``_wazirx_request`` bypasses the throttler, so a rate-limit hit is treated as a transient
-        "still pending" rather than an error — the loop simply retries on the next (spaced) tick.
+        The withdraw-history endpoint is aggressively rate limited (429 / code 2136), so a
+        rate-limit hit is treated as a transient "still pending" rather than an error — the loop
+        simply retries on the next (spaced) tick.
         """
         try:
             history = await self.get_withdraw_history(withdrawOrderId=transfer.client_transfer_id)

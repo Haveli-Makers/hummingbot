@@ -1,12 +1,24 @@
 import json
 import re
+import tempfile
 from decimal import Decimal
+from pathlib import Path
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
+from unittest.mock import AsyncMock, MagicMock
 
 from aioresponses import aioresponses
 
+from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger
+from hummingbot.client.config.config_helpers import (
+    ClientConfigAdapter,
+    api_keys_from_connector_config_map,
+    load_connector_config_map_from_file,
+    save_to_yml,
+)
+from hummingbot.client.config.security import Security
 from hummingbot.connector.exchange.wazirx import wazirx_constants as CONSTANTS
 from hummingbot.connector.exchange.wazirx.wazirx_exchange import WazirxAPIError, WazirxExchange
+from hummingbot.connector.exchange.wazirx.wazirx_utils import WazirxConfigMap
 from hummingbot.connector.wallet_transfer.wallet_transfer_data_types import TransferState, TransferType, WalletTransfer
 from hummingbot.core.event.event_logger import EventLogger
 from hummingbot.core.event.events import MarketEvent
@@ -589,3 +601,170 @@ class WazirxWalletTransferTest(IsolatedAsyncioWrapperTestCase):
         )
         with self.assertRaises(ValueError):
             await exchange.get_sub_account_transfer_history()
+
+    # ── How transfers are signed and sent alongside the rotating trading keys ──
+
+    def _rotating_exchange(self):
+        """Three trading keys in rotation, plus the master key; every signed send is recorded."""
+        exchange = WazirxExchange(
+            wazirx_api_key="k1,k2,k3",
+            wazirx_api_secret="s1,s2,s3",
+            wazirx_master_api_key="mk",
+            wazirx_master_api_secret="ms",
+            wazirx_master_email="master@example.com",
+            trading_pairs=["BTC-INR"],
+            trading_required=False,
+            domain=CONSTANTS.DEFAULT_DOMAIN,
+        )
+        exchange._set_current_timestamp(1000)
+        self.sent, self.responses = [], []
+
+        async def send(auth, method, url, params, params_in_query=False):
+            self.sent.append((auth.api_key, method, url, params_in_query))
+            return self.responses.pop(0)
+
+        exchange._send_signed_request = AsyncMock(side_effect=send)
+        exchange._update_time_synchronizer = AsyncMock()
+        return exchange
+
+    async def _internal_transfer(self, exchange, transfer_id="t-sig"):
+        transfer = WalletTransfer(
+            client_transfer_id=transfer_id, transfer_type=TransferType.SUB_TO_MASTER, asset="USDT",
+            amount=Decimal("5"), creation_timestamp=1000.0, source="sub+1@example.com",
+        )
+        await exchange._create_transfer(transfer)
+        return exchange.get_transfer(transfer_id)
+
+    async def test_master_transfer_is_signed_with_the_master_key_and_params_in_the_url(self):
+        exchange = self._rotating_exchange()
+        self.responses = [(200, None, {"status": "success", "txnId": 9})]
+
+        tracked = await self._internal_transfer(exchange)
+
+        self.assertEqual(TransferState.COMPLETED, tracked.state)
+        self.assertEqual([("mk", "POST", self._transfer_url(), True)], self.sent)
+
+    async def test_master_transfer_resyncs_the_clock_and_retries_once_after_error_2098(self):
+        exchange = self._rotating_exchange()
+        self.responses = [(400, None, '{"code":2098,"message":"Request out of receiving window"}'),
+                          (200, None, {"status": "success", "txnId": 9})]
+
+        tracked = await self._internal_transfer(exchange)
+
+        self.assertEqual(TransferState.COMPLETED, tracked.state)
+        self.assertEqual(["mk", "mk"], [api_key for api_key, *_ in self.sent])
+        exchange._update_time_synchronizer.assert_awaited_once()
+
+    async def test_master_transfer_is_not_retried_after_a_429(self):
+        exchange = self._rotating_exchange()
+        self.responses = [(429, None, "Too many api request")]
+
+        tracked = await self._internal_transfer(exchange)
+
+        self.assertEqual(TransferState.FAILED, tracked.state)  # WazirX did not process it
+        self.assertEqual(1, len(self.sent))
+
+    async def test_a_refused_master_key_never_touches_the_trading_keys(self):
+        exchange = self._rotating_exchange()
+        self.responses = [(400, None, '{"code":2005,"message":"Signature is incorrect"}')]
+
+        tracked = await self._internal_transfer(exchange)
+
+        self.assertEqual(TransferState.FAILED, tracked.state)
+        self.assertEqual([0, 1, 2], exchange._key_pool.active_indexes)
+
+    async def test_ip_ban_on_a_master_request_pauses_every_signed_request(self):
+        exchange = self._rotating_exchange()
+        self.responses = [(418, None, "banned")]
+
+        await self._internal_transfer(exchange)
+
+        with self.assertRaises(IOError):
+            exchange._key_pool.raise_if_paused()
+
+    async def test_transfer_during_an_ip_ban_pause_is_failed_not_unknown(self):
+        # The pool refuses before anything is sent, so the transfer cannot have moved funds.
+        exchange = self._rotating_exchange()
+        exchange._key_pool.pause(60)
+
+        tracked = await self._internal_transfer(exchange)
+
+        self.assertEqual([], self.sent)
+        self.assertEqual(TransferState.FAILED, tracked.state)
+        self.assertIn("paused", tracked.error_message)
+
+    async def test_withdrawal_uses_the_first_key_in_rotation_and_never_rotates(self):
+        exchange = self._rotating_exchange()
+        self.responses = [(200, None, [self._address_book_entry()]),
+                          (200, None, self._coins_payload()),
+                          (200, None, {"id": 1234567})]
+        transfer = WalletTransfer(
+            client_transfer_id="w-key", transfer_type=TransferType.WITHDRAWAL, asset="USDT",
+            amount=Decimal("10"), creation_timestamp=1000.0, address_book_id="980",
+        )
+
+        update = await exchange._place_withdrawal(transfer)
+
+        self.assertEqual(TransferState.SUBMITTED, update.new_state)
+        self.assertEqual(["k1", "k1", "k1"], [api_key for api_key, *_ in self.sent])
+        self.assertEqual(("k1", "POST", CONSTANTS.REST_URL + CONSTANTS.CRYPTO_WITHDRAW_PATH_URL, True), self.sent[-1])
+
+        # Once key 1 is out of rotation, withdrawals move to the next key still in it.
+        exchange._key_pool.set_active([1, 2])
+        self.responses = [(200, None, [])]
+        await exchange.get_withdraw_history(withdrawOrderId="w-key")
+        self.assertEqual("k2", self.sent[-1][0])
+
+    async def test_a_withdraw_permission_refusal_keeps_the_key_in_trading_rotation(self):
+        exchange = self._rotating_exchange()
+        self.responses = [(200, None, [self._address_book_entry()]),
+                          (200, None, self._coins_payload()),
+                          (400, None, '{"code":2078,"message":"Permission denied for this API key"}')]
+        transfer = WalletTransfer(
+            client_transfer_id="w-perm", transfer_type=TransferType.WITHDRAWAL, asset="USDT",
+            amount=Decimal("10"), creation_timestamp=1000.0, address_book_id="980",
+        )
+
+        await exchange._create_transfer(transfer)
+
+        self.assertEqual(TransferState.FAILED, exchange.get_transfer("w-perm").state)
+        self.assertEqual(3, len(self.sent))  # the withdrawal was not retried on another key
+        self.assertEqual([0, 1, 2], exchange._key_pool.active_indexes)
+
+    async def test_params_in_the_url_are_sent_verbatim_through_the_shared_session(self):
+        exchange = WazirxExchange(wazirx_api_key="k", wazirx_api_secret="s", trading_pairs=[],
+                                  trading_required=False)
+        response = MagicMock(status=200, headers={})
+        response.json = AsyncMock(return_value={"status": "success"})
+        rest_assistant = MagicMock()
+        rest_assistant.call = AsyncMock(return_value=response)
+        exchange._web_assistants_factory.get_rest_assistant = AsyncMock(return_value=rest_assistant)
+
+        await exchange._send_signed_request(
+            auth=exchange._key_pool.auth(0), method="POST", url=self._transfer_url(),
+            params={"fromEmail": "sub+1@example.com", "amount": "5"}, params_in_query=True)
+
+        request = rest_assistant.call.call_args.kwargs["request"]
+        self.assertEqual(CONSTANTS.SIGNED_REQUEST_TIMEOUT, rest_assistant.call.call_args.kwargs["timeout"])
+        self.assertIsNone(request.data)
+        # %2B and %40 must reach WazirX exactly as signed; requoting would decode the %40.
+        self.assertTrue(request.url.raw_query_string.startswith("fromEmail=sub%2B1%40example.com&amount=5&"))
+        self.assertIn("&signature=", request.url.raw_query_string)
+
+    def test_master_email_survives_a_config_save_and_reload(self):
+        # Every SecretStr is saved encrypted, so the email must be decrypted again on load.
+        previous_manager = Security.secrets_manager
+        Security.secrets_manager = ETHKeyFileSecretManger(password="test-password")
+        self.addCleanup(setattr, Security, "secrets_manager", previous_manager)
+        config = ClientConfigAdapter(WazirxConfigMap.model_construct())
+        config.wazirx_api_key = "k"
+        config.wazirx_api_secret = "s"
+        config.wazirx_master_email = "master@example.com"
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "wazirx.yml"
+            save_to_yml(path, config)
+            self.assertNotIn("master@example.com", path.read_text())  # stored encrypted
+            api_keys = api_keys_from_connector_config_map(load_connector_config_map_from_file(path))
+
+        self.assertEqual("master@example.com", api_keys["wazirx_master_email"])

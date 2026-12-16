@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1036,9 +1037,14 @@ class CoindcxExchange(WalletTransferExecutorMixin, ExchangePyBase):
         A trade history request for these orders' fills: the newest first, from a minute before the oldest of them
         was created. CoinDCX returns the oldest trades first unless asked otherwise, so on an account with many trades
         a plain request never reaches the new ones.
+
+        An order created before the connector's first tick has a NaN creation time (the clock reads NaN until then).
+        Such a time is left out rather than failing the whole request; with no lower bound the newest trades still
+        come first.
         """
         request: Dict[str, Any] = {"limit": 100, "sort": "desc"}
-        created = [order.creation_timestamp for order in orders if order.creation_timestamp]
+        created = [order.creation_timestamp for order in orders
+                   if order.creation_timestamp and math.isfinite(order.creation_timestamp)]
         if created:
             request["from_timestamp"] = int((min(created) - 60) * 1000)
         if symbol:

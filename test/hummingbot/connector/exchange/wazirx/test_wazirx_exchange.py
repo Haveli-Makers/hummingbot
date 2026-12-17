@@ -1032,11 +1032,11 @@ class WazirxFillOrderingReviewFixTests(IsolatedAsyncioWrapperTestCase):
         self.exchange._set_trading_pair_symbol_map(
             bidict({"coinalphahbot": self.trading_pair}))
 
-    def _order(self, amount="1.0", trade_type=TradeType.BUY) -> InFlightOrder:
+    def _order(self, amount="1.0", trade_type=TradeType.BUY, price="100") -> InFlightOrder:
         order = InFlightOrder(
             client_order_id="x-WZ-1", exchange_order_id="ex-1",
             trading_pair=self.trading_pair, order_type=OrderType.LIMIT,
-            trade_type=trade_type, price=Decimal("100"),
+            trade_type=trade_type, price=Decimal(price),
             amount=Decimal(amount), creation_timestamp=1_700_000_000.0,
         )
         self.exchange._order_tracker.start_tracking_order(order)
@@ -1128,6 +1128,30 @@ class WazirxFillOrderingReviewFixTests(IsolatedAsyncioWrapperTestCase):
             fill_price=Decimal("100"), fill_timestamp=3))
         self.assertEqual(Decimal("1.0"), order.executed_amount_base)
 
+    async def test_outstanding_part_is_priced_from_the_average_not_at_it(self):
+        # ownTrade recorded 1 @ 100. The terminal frame's v=105 averages both fills, so the
+        # outstanding 1 filled at 110, not 105.
+        order = self._order(amount="2.0", price="120")
+        self.exchange._order_tracker.process_trade_update(TradeUpdate(
+            trade_id="777", client_order_id="x-WZ-1", exchange_order_id="ex-1", trading_pair=self.trading_pair,
+            fee=AddedToCostTradeFee(), fill_base_amount=Decimal("1.0"), fill_quote_amount=Decimal("100"),
+            fill_price=Decimal("100"), fill_timestamp=1))
+        self.exchange._record_outstanding_fill(order, {"z": "2.0", "p": "120", "v": "105", "E": 2}, "ex-1")
+        self.assertEqual(Decimal("110"), order.order_fills["ex-1-2.0"].fill_price)
+        self.assertEqual(Decimal("210"), order.executed_amount_quote)
+
+    async def test_own_trade_without_a_quote_amount_uses_amount_times_price(self):
+        order = self._order()
+
+        async def own_trade_without_w():
+            yield {"stream": "ownTrade",
+                   "data": {"t": "778", "o": "ex-1", "c": "x-WZ-1", "p": "100", "q": "0.4",
+                            "f": "0.1", "U": "hbot", "E": 2}}
+
+        with patch.object(self.exchange, "_iter_user_event_queue", own_trade_without_w):
+            await self.exchange._user_stream_event_listener()
+        self.assertEqual(Decimal("40"), order.executed_amount_quote)
+
 
 class WazirxExchangeApiKeyRotationTests(IsolatedAsyncioWrapperTestCase):
     level = 0
@@ -1182,6 +1206,12 @@ class WazirxExchangeApiKeyRotationTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(["s1", "s2", "s3"], [pool.auth(i).secret_key for i in range(pool.size)])
         self.assertIs(self.exchange._auth, pool.auth(0))
         self.assertEqual("k1", self.exchange.api_key)
+
+    def test_user_stream_uses_the_first_key_still_in_rotation(self):
+        # Key 1 was rejected and left rotation: the account stream must not keep minting with it.
+        self.exchange._key_pool.set_active([1, 2])
+        source = self.exchange._user_stream_tracker.data_source
+        self.assertIs(self.exchange._key_pool.auth(1), source._stream_auth())
 
     async def test_signed_requests_rotate_across_keys(self):
         self.responses = [(200, None, []) for _ in range(4)]

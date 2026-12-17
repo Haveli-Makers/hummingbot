@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 import aiohttp
 
@@ -38,15 +38,23 @@ class WazirxAPIUserStreamDataSource(UserStreamTrackerDataSource):
 
     def __init__(self, auth: Any, trading_pairs: Optional[List[str]] = None,
                  connector: Optional[ExchangePyBase] = None, api_factory=None,
-                 domain: str = CONSTANTS.DEFAULT_DOMAIN):
+                 domain: str = CONSTANTS.DEFAULT_DOMAIN,
+                 auth_provider: Optional[Callable[[], Any]] = None):
         super().__init__()
         self._auth = auth
+        # Gives the auth to mint the stream's auth_key with, on each connection: the connector passes the first
+        # key still in rotation. Without one, ``auth`` is used.
+        self._auth_provider = auth_provider
+        self._connection_auth: Any = None
         self._trading_pairs = trading_pairs or []
         self._connector = connector
         self._api_factory = api_factory
         self._domain = domain
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
         self._last_recv_time = 0.0
+
+    def _stream_auth(self) -> Any:
+        return self._auth_provider() if self._auth_provider is not None else self._auth
 
     @property
     def last_recv_time(self) -> float:
@@ -60,7 +68,8 @@ class WazirxAPIUserStreamDataSource(UserStreamTrackerDataSource):
                 # auth_key is required on the subscribe frame for private streams.
                 # force_refresh: a cached key can be nearly expired by the time a
                 # reconnect re-subscribes, which would silently fail the subscribe.
-                auth_key = await self._auth.get_ws_auth_key(force_refresh=True)
+                self._connection_auth = self._stream_auth()
+                auth_key = await self._connection_auth.get_ws_auth_key(force_refresh=True)
 
                 session = aiohttp.ClientSession()
                 # heartbeat=None: WazirX expects an application-level ping
@@ -102,6 +111,9 @@ class WazirxAPIUserStreamDataSource(UserStreamTrackerDataSource):
                 # NOTE: no backoff sleep in this finally. UserStreamTracker.stop()
                 # cancels this task and awaits it, so a sleep here would run on the
                 # CancelledError path too and add ~5s to every connector stop/restart.
+                # The stream is down from here: a time kept from this connection would
+                # report the next one live before it has subscribed (or if it never does).
+                self._last_recv_time = 0.0
                 if ping_task is not None:
                     ping_task.cancel()
                 if self._ws is not None:
@@ -160,6 +172,13 @@ class WazirxAPIUserStreamDataSource(UserStreamTrackerDataSource):
         try:
             while True:
                 await asyncio.sleep(CONSTANTS.WS_HEARTBEAT_TIME_INTERVAL)
+                if self._auth_provider is not None and self._stream_auth() is not self._connection_auth:
+                    # The key this stream subscribed with left rotation (WazirX rejected it). Its
+                    # subscription may go quiet, so reconnect with a key that is still in rotation.
+                    self.logger().warning("WazirX user stream's API key is out of rotation; reconnecting.")
+                    if self._ws is not None:
+                        await self._ws.close()
+                    return
                 if self._ws is not None and not self._ws.closed:
                     await self._ws.send_json({"event": "ping"})
         except asyncio.CancelledError:

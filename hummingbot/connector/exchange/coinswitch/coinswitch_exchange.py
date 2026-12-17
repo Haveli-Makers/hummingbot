@@ -6,6 +6,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from bidict import bidict
 
+from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.constants import s_decimal_NaN
 from hummingbot.connector.exchange.coinswitch import (
     coinswitch_constants as CONSTANTS,
@@ -29,6 +30,29 @@ from hummingbot.core.data_type.user_stream_tracker_data_source import UserStream
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
 _logger = logging.getLogger(__name__)
+
+
+class CoinswitchOrderTracker(ClientOrderTracker):
+    """
+    Keeps one fill source per order. The /orderupdates socket and the REST order endpoint report the same
+    executions under different ids (a cumulative-keyed synthetic id against the venue's trade_id), which the
+    trade-id dedup can't match. Once the socket has recorded a fill for an order, its REST trades are dropped
+    here, and the socket's cumulative ``z`` reports the rest of the order. Every REST path applies trades through
+    ``process_trade_update``: the status poll, and any direct caller of _all_trade_updates_for_order, which itself
+    still reports what REST says. The socket path uses ``process_websocket_trade_update``.
+    """
+
+    def __init__(self, connector, websocket_fill_order_ids: set):
+        super().__init__(connector=connector)
+        self._websocket_fill_order_ids = websocket_fill_order_ids
+
+    def process_trade_update(self, trade_update: TradeUpdate):
+        if trade_update.exchange_order_id in self._websocket_fill_order_ids:
+            return
+        super().process_trade_update(trade_update)
+
+    def process_websocket_trade_update(self, trade_update: TradeUpdate):
+        super().process_trade_update(trade_update)
 
 
 class CoinswitchExchange(ExchangePyBase):
@@ -73,11 +97,12 @@ class CoinswitchExchange(ExchangePyBase):
         # has no per-order trades endpoint to re-deliver that fill — so the frame is
         # held here and replayed rather than dropped. {exchange_order_id: (deadline, frame)}
         self._deferred_order_frames: Dict[str, Tuple[float, Dict[str, Any]]] = {}
-        # Exchange order ids for which the REST trades endpoint has actually returned
-        # fills. Those are authoritative and carry the venue's real trade_id, so the
-        # websocket must stop synthesizing cumulative-keyed fills for them or the same
-        # execution gets recorded twice under two different id spaces.
+        # The fill source of each order, by exchange order id. The socket and REST report the same
+        # execution under two id spaces that can't dedup, so each order keeps whichever recorded its
+        # first fill: REST (the socket then stops synthesizing for it) or the socket (the order
+        # tracker then drops its REST trades). Set before super().__init__, which creates the tracker.
         self._rest_fill_order_ids: set = set()
+        self._websocket_fill_order_ids: set = set()
 
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
@@ -571,15 +596,23 @@ class CoinswitchExchange(ExchangePyBase):
                         continue  # subscribe ack / unknown status
 
                     # Replay any frames that arrived before their order was tracked,
-                    # then handle this one. Doing it here (rather than on a timer)
-                    # keeps the retry on the same task with no extra machinery.
-                    for frame in self._due_deferred_frames():
-                        self._process_order_frame(frame)
+                    # then handle this one. The status poll retries them too.
+                    self._replay_deferred_frames()
 
                     if not self._process_order_frame(event_message):
                         # An order that has already finished is still in the fillable
                         # map: its late or repeated frames have nothing to retry.
                         if exchange_order_id in self._order_tracker.all_fillable_orders_by_exchange_order_id:
+                            continue
+                        # Only an order still waiting for its placement response can be
+                        # missing its exchange id. With none waiting, the frame is for an
+                        # order this connector didn't place (a manual order, or another
+                        # bot on the same key): holding it would only retry it on every
+                        # frame and warn about it 15 s later.
+                        if not self._has_order_awaiting_exchange_id():
+                            self.logger().debug(
+                                f"Ignoring CoinSwitch order frame for {exchange_order_id}: "
+                                f"not an order this connector placed.")
                             continue
                         # Not tracked yet: the /orderupdates push beat the REST
                         # place_order response that assigns exchange_order_id. Hold
@@ -604,13 +637,34 @@ class CoinswitchExchange(ExchangePyBase):
         deferred: a marketable order can send its only frame first, and then no later frame comes to replay it.
         """
         exchange_order_id = await super()._place_order_and_process_update(order, **kwargs)
+        # The tracker applies the OPEN update above in a task of its own, so the order doesn't have its exchange
+        # id yet. Give it now, before anything else runs: a frame handled before that task would otherwise not
+        # match the order and be held, waiting for a later frame that a marketable order never sends.
+        order.update_exchange_order_id(str(exchange_order_id))
         deferred = self._deferred_order_frames.get(str(exchange_order_id))
         if deferred is not None:
-            # The tracker applies the OPEN update above in a task of its own, so the order doesn't have its
-            # exchange id yet; give it now, or the frame can't be matched to the order.
-            order.update_exchange_order_id(str(exchange_order_id))
             self._process_order_frame(deferred[1])
         return exchange_order_id
+
+    async def _update_order_status(self):
+        # Held frames are retried here as well as on the next order frame, which may never come.
+        self._replay_deferred_frames()
+        await super()._update_order_status()
+
+    def _replay_deferred_frames(self) -> None:
+        for frame in self._due_deferred_frames():
+            self._process_order_frame(frame)
+
+    def _has_order_awaiting_exchange_id(self) -> bool:
+        return any(order.exchange_order_id is None for order in self._order_tracker.active_orders.values())
+
+    def _create_order_tracker(self) -> ClientOrderTracker:
+        return CoinswitchOrderTracker(connector=self, websocket_fill_order_ids=self._websocket_fill_order_ids)
+
+    def _remember_fill_source(self, order_ids: set, exchange_order_id: str) -> None:
+        """Adds an order to a fill-source set, first forgetting orders no longer tracked: no trade can reach them."""
+        order_ids.intersection_update(self._order_tracker.all_fillable_orders_by_exchange_order_id)
+        order_ids.add(exchange_order_id)
 
     def _defer_order_frame(self, exchange_order_id: str, frame: Dict[str, Any]) -> None:
         """Hold an unmatched order frame for a short retry window (latest wins)."""
@@ -666,8 +720,7 @@ class CoinswitchExchange(ExchangePyBase):
         # those carry the venue's own trade_id, which can never dedup against a
         # cumulative-keyed synthetic id, so emitting both records one execution twice.
         if delta > Decimal("0") and exchange_order_id not in self._rest_fill_order_ids:
-            avg_price = Decimal(str(
-                event_message.get("v") or event_message.get("p") or "0"))
+            fill_price = self._websocket_fill_price(tracked_order, event_message, filled_total, delta)
             fee = self._synthetic_fill_fee(tracked_order)
             trade_update = TradeUpdate(
                 trade_id=f"{exchange_order_id}-{filled_total}",
@@ -676,11 +729,12 @@ class CoinswitchExchange(ExchangePyBase):
                 trading_pair=tracked_order.trading_pair,
                 fee=fee,
                 fill_base_amount=delta,
-                fill_quote_amount=delta * avg_price,
-                fill_price=avg_price,
+                fill_quote_amount=delta * fill_price,
+                fill_price=fill_price,
                 fill_timestamp=update_ts,
             )
-            self._order_tracker.process_trade_update(trade_update)
+            self._remember_fill_source(self._websocket_fill_order_ids, exchange_order_id)
+            self._order_tracker.process_websocket_trade_update(trade_update)
 
         order_update = OrderUpdate(
             trading_pair=tracked_order.trading_pair,
@@ -691,6 +745,28 @@ class CoinswitchExchange(ExchangePyBase):
         )
         self._order_tracker.process_order_update(order_update=order_update)
         return True
+
+    @staticmethod
+    def _websocket_fill_price(order: InFlightOrder, frame: Dict[str, Any],
+                              filled_total: Decimal, delta: Decimal) -> Decimal:
+        """
+        Price of the newly filled ``delta``. ``v`` is the order's average over everything filled so far, not the
+        price of the latest fill, so once part of the order is recorded the new part's price is what that average
+        implies for it: (z × v − quote already recorded) / delta. That falls back to ``v`` where it can't be a
+        real fill price (not positive, or past the limit), and a frame without ``v`` is priced at its limit ``p``.
+        """
+        average = Decimal(str(frame.get("v") or "0"))
+        if average <= 0:
+            return Decimal(str(frame.get("p") or "0"))
+        if order.executed_amount_base <= 0:
+            return average
+        price = (filled_total * average - order.executed_amount_quote) / delta
+        limit = order.price
+        if limit.is_finite() and limit > 0:
+            past_limit = price > limit if order.trade_type is TradeType.BUY else price < limit
+        else:
+            past_limit = False
+        return average if price <= 0 or past_limit else price
 
     def _synthetic_fill_fee(self, order: InFlightOrder) -> TradeFeeBase:
         """
@@ -785,22 +861,23 @@ class CoinswitchExchange(ExchangePyBase):
                     order_data = response.get("data", {})
                     trades = order_data.get("trades", [])
 
-                    if trades:
-                        # REST returned real trades for this order, so it — not the
-                        # websocket's cumulative-keyed synthesis — is the source of
-                        # truth from here on. The two id spaces cannot dedup against
-                        # each other, so without this the same execution would be
-                        # recorded twice and the order would over-fill. Today this
-                        # endpoint returns nothing for CoinSwitch spot; the guard is
-                        # here so a venue fix or a different symbol cannot silently
-                        # corrupt fill accounting.
-                        if str(order.exchange_order_id) not in self._rest_fill_order_ids:
-                            self.logger().info(
-                                f"CoinSwitch REST trades are now available for order "
-                                f"{order.exchange_order_id}; using them as the authoritative "
-                                f"fill source and stopping websocket fill synthesis for it."
-                            )
-                        self._rest_fill_order_ids.add(str(order.exchange_order_id))
+                    oid = str(order.exchange_order_id)
+                    if (trades and oid not in self._rest_fill_order_ids
+                            and oid not in self._websocket_fill_order_ids):
+                        # REST returned real trades before the websocket recorded any
+                        # fill for this order, so REST is its fill source from here on and
+                        # the websocket stops synthesizing for it. The two id spaces
+                        # cannot dedup against each other, so using both would record the
+                        # same execution twice. An order the websocket already filled
+                        # keeps the websocket: the order tracker drops these trades, and
+                        # they are still returned as REST reports them. Today this
+                        # endpoint returns nothing for CoinSwitch spot; the guard is here
+                        # so a venue fix cannot silently corrupt fill accounting.
+                        self.logger().info(
+                            f"CoinSwitch REST trades are now available for order {oid}; using "
+                            f"them as its fill source and stopping websocket fill synthesis for it."
+                        )
+                        self._remember_fill_source(self._rest_fill_order_ids, oid)
 
                     for trade in trades:
                         fee = TradeFeeBase.new_spot_fee(

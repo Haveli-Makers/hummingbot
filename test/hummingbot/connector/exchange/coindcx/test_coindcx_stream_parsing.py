@@ -227,6 +227,22 @@ class CoindcxStreamFillFeeTests(IsolatedAsyncioWrapperTestCase):
                          request["data"])  # newest first, from a minute before the order was created
         self.exchange._sleep.assert_not_awaited()
 
+    async def test_an_order_created_before_the_first_tick_still_finds_its_rest_fills(self):
+        # Live 14 Dec 2026, e2e suite (no Clock): the order's creation time was NaN, int(NaN) raised while building the
+        # request, and the REST fill path quietly returned no trades for an order that had filled.
+        self.exchange._set_current_timestamp(float("nan"))
+        self.exchange.start_tracking_order(order_id="haveli-B4", exchange_order_id="4125327913", trading_pair="ETH-INR",
+                                           trade_type=TradeType.BUY, price=Decimal("174000"),
+                                           amount=Decimal("0.0007"), order_type=OrderType.LIMIT)
+        order = self.exchange.in_flight_orders["haveli-B4"]
+        self.exchange._api_post = AsyncMock(return_value=[self.rest_trade(order_id="4125327913")])
+
+        trade_updates = await self.exchange._all_trade_updates_for_order(order)
+
+        self.assertEqual(["352917974"], [update.trade_id for update in trade_updates])
+        self.assertEqual({"symbol": "ETHINR", "limit": 100, "sort": "desc"},
+                         self.exchange._api_post.call_args.kwargs["data"])  # no lower bound, still newest first
+
     async def test_rest_is_read_again_until_it_has_the_fill(self):
         self.exchange._api_post = AsyncMock(side_effect=[[], [self.rest_trade()]])
 

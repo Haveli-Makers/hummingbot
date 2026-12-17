@@ -76,6 +76,41 @@ class ZebpayOrderBookDataSourceTests(unittest.IsolatedAsyncioTestCase):
             prices = await self.source.get_last_traded_prices(["BTC-INR"])
         self.assertEqual({"BTC-INR": 3_000_000.0}, prices)
 
+    @staticmethod
+    def _trade(trade_id: int, ts_ms: int, price: str) -> dict:
+        # Shape of a live /market/trades item.
+        return {"id": trade_id, "side": "buy", "amount": "0.0001", "price": price,
+                "timestamp": ts_ms, "isBuyerMaker": False, "symbol": "BTC-INR"}
+
+    async def _poll_trade_prices(self, trades: list) -> list:
+        with patch.object(self.connector, "_api_get", new_callable=AsyncMock) as mock_get:
+            mock_get.return_value = {"data": trades, "statusCode": 200, "statusDescription": "Success"}
+            await self.source._fetch_public_trades()
+        queue = self.source._message_queue[self.source._trade_messages_queue_key]
+        prices = []
+        while not queue.empty():
+            prices.append(queue.get_nowait()["price"])
+        return prices
+
+    async def test_first_trades_poll_passes_on_only_the_newest_trade(self):
+        # Zebpay lists a day of trades newest first. Passed on as they came, the order
+        # book's last trade price ended on the oldest one.
+        trades = [self._trade(125882177, 1797237499911, "4795000"),
+                  self._trade(125881965, 1797237442442, "4800000"),
+                  self._trade(125614592, 1797151595000, "4961851.51")]
+        self.assertEqual(["4795000"], await self._poll_trade_prices(trades))
+
+    async def test_later_trades_polls_pass_on_only_new_trades_oldest_first(self):
+        t1 = self._trade(100, 1797237400000, "1")
+        t2 = self._trade(101, 1797237401000, "2")
+        t3 = self._trade(102, 1797237402000, "3")
+        # Same millisecond, as seen live: the id orders them.
+        t4 = self._trade(103, 1797237403000, "4")
+        t5 = self._trade(104, 1797237403000, "5")
+        await self._poll_trade_prices([t3, t2, t1])
+        self.assertEqual(["4", "5"], await self._poll_trade_prices([t5, t4, t3, t2]))
+        self.assertEqual([], await self._poll_trade_prices([t5, t4, t3, t2]))
+
 
 class ZebpayOrderBookPollConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     """

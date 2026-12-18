@@ -181,13 +181,32 @@ class CoinswitchPerpetualDerivative(PerpetualDerivativePyBase):
     # ---- factories -----------------------------------------------------------
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
+        # Kept so the server-time calls share the connector's proxy and session.
+        self._connections_factory = web_utils.build_connections_factory(self._proxy_url or None)
         return web_utils.build_api_factory(
             throttler=self._throttler,
             time_synchronizer=self._time_synchronizer,
             domain=self._domain,
             auth=self._auth,
-            proxy_url=self._proxy_url or None,
+            connections_factory=self._connections_factory,
         )
+
+    async def _update_time_synchronizer(self, pass_on_non_cancelled_error: bool = False):
+        """As the base class, but the time request uses the connector's connection (and so its proxy)."""
+        try:
+            await self._time_synchronizer.update_server_time_offset_with_time_provider(
+                time_provider=web_utils.get_current_server_time(
+                    throttler=self._throttler,
+                    domain=self.domain,
+                    connections_factory=self._connections_factory,
+                )
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if not pass_on_non_cancelled_error:
+                self.logger().exception(f"Error requesting time from {self.name_cap} server")
+                raise
 
     def _create_order_book_data_source(self) -> CoinswitchPerpetualAPIOrderBookDataSource:
         return CoinswitchPerpetualAPIOrderBookDataSource(
@@ -270,13 +289,29 @@ class CoinswitchPerpetualDerivative(PerpetualDerivativePyBase):
 
     # ---- instruments / trading rules -----------------------------------------
 
+    async def _market_data_get(self, path_url: str, params: Dict[str, Any]) -> Any:
+        """
+        A signed market-data GET. These URLs are cached by Cloudflare for a second,
+        shared by every caller, so a 401 may be someone else's cached answer rather
+        than CoinSwitch's answer to us: wait for it to expire and ask again. Without
+        keys the 401 is real (and retrying would only cache more of them).
+        """
+        retries = CONSTANTS.CACHED_401_RETRIES if self._auth.has_credentials else 0
+        for attempt in range(retries + 1):
+            try:
+                return await self._api_get(path_url=path_url, params=params, is_auth_required=True,
+                                           limit_id=path_url)
+            except asyncio.CancelledError:
+                raise
+            except IOError as exception:
+                if attempt == retries or self._http_status(exception) != 401:
+                    raise
+                self.logger().debug(f"401 on {path_url}, probably a cached answer; asking again in "
+                                    f"{CONSTANTS.CACHED_401_RETRY_DELAY}s.")
+                await self._sleep(CONSTANTS.CACHED_401_RETRY_DELAY)
+
     async def _make_trading_rules_request(self) -> Any:
-        return await self._api_get(
-            path_url=CONSTANTS.INSTRUMENT_INFO_PATH_URL,
-            params={"exchange": CONSTANTS.EXCHANGE},
-            is_auth_required=True,
-            limit_id=CONSTANTS.INSTRUMENT_INFO_PATH_URL,
-        )
+        return await self._market_data_get(CONSTANTS.INSTRUMENT_INFO_PATH_URL, {"exchange": CONSTANTS.EXCHANGE})
 
     async def _make_trading_pairs_request(self) -> Any:
         return await self._make_trading_rules_request()
@@ -771,11 +806,16 @@ class CoinswitchPerpetualDerivative(PerpetualDerivativePyBase):
         anything not reported is removed. A snapshot with both ``mark_price`` and
         ``unrealised_pnl`` at 0 is mid-update: the size and entry price are kept,
         the previous PnL too.
+
+        A flat account gets {"message": "There are no open Positions"} and no
+        "data": that is an empty list, so any position still held is removed.
         """
-        # An error body ({"message": ...}) has no "data" and must not read as a position.
+        # Any other body without "data" (an error message) must not read as "flat".
         records = response.get("data") if isinstance(response, dict) and "data" in response else None
         if isinstance(records, dict):
             records = [records]
+        if records is None and self._is_no_open_positions_message(response):
+            records = []
         if not isinstance(records, list):
             raise IOError(f"Unexpected CoinSwitch positions response for {trading_pair}: {response}")
 
@@ -810,6 +850,11 @@ class CoinswitchPerpetualDerivative(PerpetualDerivativePyBase):
         for pos_key, position in list(self._perpetual_trading.account_positions.items()):
             if position.trading_pair == trading_pair and pos_key not in reported:
                 self._perpetual_trading.remove_position(pos_key)
+
+    @staticmethod
+    def _is_no_open_positions_message(response: Any) -> bool:
+        return (isinstance(response, dict)
+                and CONSTANTS.NO_OPEN_POSITIONS_MESSAGE in str(response.get("message", "")).lower())
 
     async def _trading_pair_position_mode_set(self, mode: PositionMode, trading_pair: str) -> Tuple[bool, str]:
         if mode is PositionMode.ONEWAY:
@@ -870,12 +915,8 @@ class CoinswitchPerpetualDerivative(PerpetualDerivativePyBase):
     async def _request_ticker(self, trading_pair: str) -> Dict[str, Any]:
         """Get Ticker answers ``{"data": {"EXCHANGE_2": {...ticker...}}}``."""
         symbol = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
-        response = await self._api_get(
-            path_url=CONSTANTS.TICKER_PATH_URL,
-            params={"exchange": CONSTANTS.EXCHANGE, "symbol": symbol},
-            is_auth_required=True,
-            limit_id=CONSTANTS.TICKER_PATH_URL,
-        )
+        response = await self._market_data_get(
+            CONSTANTS.TICKER_PATH_URL, {"exchange": CONSTANTS.EXCHANGE, "symbol": symbol})
         data = utils.unwrap_data(response)
         if isinstance(data, dict):
             for key in (CONSTANTS.EXCHANGE, symbol):
@@ -1001,12 +1042,7 @@ class CoinswitchPerpetualDerivative(PerpetualDerivativePyBase):
 
     async def get_all_pairs_prices(self) -> List[Dict[str, Any]]:
         """The 24h ticker of every contract, each with its ``symbol`` (rate and volume oracles)."""
-        response = await self._api_get(
-            path_url=CONSTANTS.ALL_PAIRS_TICKER_PATH_URL,
-            params={"exchange": CONSTANTS.EXCHANGE},
-            is_auth_required=True,
-            limit_id=CONSTANTS.ALL_PAIRS_TICKER_PATH_URL,
-        )
+        response = await self._market_data_get(CONSTANTS.ALL_PAIRS_TICKER_PATH_URL, {"exchange": CONSTANTS.EXCHANGE})
         data = utils.unwrap_data(response)
         if isinstance(data, dict):
             return [{**ticker, "symbol": ticker.get("symbol") or symbol}

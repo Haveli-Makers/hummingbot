@@ -1,4 +1,4 @@
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from hummingbot.connector.derivative.coinswitch_perpetual import coinswitch_perpetual_constants as CONSTANTS
 from hummingbot.connector.time_synchronizer import TimeSynchronizer
@@ -29,25 +29,36 @@ def build_api_factory(
         time_provider: Optional[Callable] = None,
         auth: Optional[AuthBase] = None,
         proxy_url: Optional[str] = None,
+        connections_factory: Optional[Any] = None,
 ) -> WebAssistantsFactory:
+    """
+    ``connections_factory`` (else one built from ``proxy_url``) carries every
+    request, the server-time calls of the time synchronizer included, so a
+    proxied connector never reaches CoinSwitch directly.
+    """
     throttler = throttler or create_throttler()
     time_synchronizer = time_synchronizer or TimeSynchronizer()
-    time_provider = time_provider or (lambda: get_current_server_time(throttler=throttler, domain=domain))
+    connections_factory = connections_factory or build_connections_factory(proxy_url)
+    time_provider = time_provider or (lambda: get_current_server_time(
+        throttler=throttler, domain=domain, connections_factory=connections_factory))
     return WebAssistantsFactory(
         throttler=throttler,
         auth=auth,
-        connections_factory=_build_connections_factory(proxy_url),
+        connections_factory=connections_factory,
         rest_pre_processors=[
             TimeSynchronizerRESTPreProcessor(synchronizer=time_synchronizer, time_provider=time_provider),
         ],
     )
 
 
-def build_api_factory_without_time_synchronizer_pre_processor(throttler: AsyncThrottler) -> WebAssistantsFactory:
-    return WebAssistantsFactory(throttler=throttler)
+def build_api_factory_without_time_synchronizer_pre_processor(
+        throttler: AsyncThrottler,
+        connections_factory: Optional[Any] = None,
+) -> WebAssistantsFactory:
+    return WebAssistantsFactory(throttler=throttler, connections_factory=connections_factory)
 
 
-def _build_connections_factory(proxy_url: Optional[str]):
+def build_connections_factory(proxy_url: Optional[str]):
     """
     A proxied session when the connector is configured with a proxy URL (for API
     keys restricted to whitelisted IPs, see ``docs/PROXY_SERVER_GUIDE.md``),
@@ -69,10 +80,16 @@ def create_throttler() -> AsyncThrottler:
 async def get_current_server_time(
         throttler: Optional[AsyncThrottler] = None,
         domain: str = CONSTANTS.DEFAULT_DOMAIN,
+        connections_factory: Optional[Any] = None,
 ) -> float:
-    """Server time in milliseconds from the unsigned ``/trade/api/v2/time``."""
+    """
+    Server time in milliseconds from the unsigned ``/trade/api/v2/time``. Pass the
+    connector's ``connections_factory`` so the call uses its proxy (if any) and
+    its open session; without it the call goes direct.
+    """
     throttler = throttler or create_throttler()
-    api_factory = build_api_factory_without_time_synchronizer_pre_processor(throttler=throttler)
+    api_factory = build_api_factory_without_time_synchronizer_pre_processor(
+        throttler=throttler, connections_factory=connections_factory)
     rest_assistant = await api_factory.get_rest_assistant()
     response = await rest_assistant.execute_request(
         url=public_rest_url(path_url=CONSTANTS.SERVER_TIME_PATH_URL, domain=domain),

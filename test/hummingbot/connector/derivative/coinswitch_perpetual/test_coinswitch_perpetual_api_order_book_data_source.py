@@ -37,29 +37,29 @@ class CoinswitchPerpetualAPIOrderBookDataSourceTests(IsolatedAsyncioWrapperTestC
             raise KeyError(symbol)
 
         self.connector.trading_pair_associated_to_exchange_symbol = AsyncMock(side_effect=_pair)
-        self.connector._api_get = AsyncMock(return_value={"data": BOOK})
+        self.connector._market_data_get = AsyncMock(return_value={"data": BOOK})
         self.data_source = CoinswitchPerpetualAPIOrderBookDataSource(
             trading_pairs=["BTC-USDT"], connector=self.connector, api_factory=MagicMock())
         self.data_source._time = lambda: 1732685132.0
 
-    async def test_rest_snapshot_is_signed_l2(self):
+    async def test_rest_snapshot_is_an_l2_market_data_get(self):
+        # _market_data_get signs the request and retries a cached 401 (tested with the connector).
         message = await self.data_source._order_book_snapshot("BTC-USDT")
-        kwargs = self.connector._api_get.call_args.kwargs
-        self.assertEqual(CONSTANTS.ORDER_BOOK_PATH_URL, kwargs["path_url"])
-        self.assertEqual({"exchange": "EXCHANGE_2", "symbol": "BTCUSDT", "l2Orderbook": "true"}, kwargs["params"])
-        self.assertTrue(kwargs["is_auth_required"])
+        path_url, params = self.connector._market_data_get.call_args.args
+        self.assertEqual(CONSTANTS.ORDER_BOOK_PATH_URL, path_url)
+        self.assertEqual({"exchange": "EXCHANGE_2", "symbol": "BTCUSDT", "l2Orderbook": "true"}, params)
         self.assertEqual(OrderBookMessageType.SNAPSHOT, message.type)
         self.assertEqual(1732685131699, message.update_id)
         self.assertEqual(95136.6, message.bids[0].price)
 
     async def test_rest_snapshot_failure_falls_back_to_the_socket_snapshot(self):
-        self.connector._api_get = AsyncMock(side_effect=IOError("HTTP status is 401. Invalid Access"))
+        self.connector._market_data_get = AsyncMock(side_effect=IOError("HTTP status is 401. Invalid Access"))
         await self.data_source._parse_order_book_snapshot_message(BOOK, asyncio.Queue())
         message = await self.data_source._order_book_snapshot("BTC-USDT")
         self.assertEqual(1732685131699, message.update_id)
 
     async def test_rest_snapshot_failure_without_socket_frames_raises(self):
-        self.connector._api_get = AsyncMock(return_value={"message": "weird"})
+        self.connector._market_data_get = AsyncMock(return_value={"message": "weird"})
         with patch.object(CONSTANTS, "WS_FIRST_FRAME_TIMEOUT", 0.01):
             with self.assertRaises(IOError):
                 await self.data_source._order_book_snapshot("BTC-USDT")

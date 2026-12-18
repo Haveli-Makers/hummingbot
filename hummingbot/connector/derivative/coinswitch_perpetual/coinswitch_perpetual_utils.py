@@ -88,14 +88,18 @@ def base_and_quote(symbol: str, instrument: Dict[str, Any]) -> Optional[tuple]:
 
 def price_increment(instrument: Dict[str, Any]) -> Decimal:
     """
-    ``tick_size`` is an integer count of units at ``price_precision`` decimals
-    (tick_size 5 with price_precision 2 is a 0.05 step).
+    ``tick_size`` is the number of price decimals, so the step is 10^-tick_size
+    (BTCUSDT: tick_size 1 is a 0.1 step). Checked against live order books: on
+    every sampled contract the prices sit on that step and use all of it, while
+    ``price_precision`` is often one more and is not the step (BTCUSDT: 2).
+    ``quote_asset_precision`` (equal to tick_size on every contract) and then
+    ``price_precision`` are the fallbacks when tick_size is missing.
     """
-    precision = int(to_decimal(instrument.get("price_precision"), Decimal("0")))
-    ticks = to_decimal(instrument.get("tick_size"), Decimal("1"))
-    if ticks <= 0:
-        ticks = Decimal("1")
-    return ticks * Decimal("1").scaleb(-precision)
+    for field in ("tick_size", "quote_asset_precision", "price_precision"):
+        decimals = to_decimal(instrument.get(field), Decimal("-1"))
+        if decimals >= 0 and decimals == decimals.to_integral_value():
+            return Decimal("1").scaleb(-int(decimals))
+    return Decimal("1")
 
 
 def quantity_increment(instrument: Dict[str, Any]) -> Decimal:

@@ -84,12 +84,8 @@ class CoinswitchPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource)
 
     async def _request_order_book_snapshot(self, trading_pair: str) -> Dict[str, Any]:
         symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
-        return await self._connector._api_get(
-            path_url=CONSTANTS.ORDER_BOOK_PATH_URL,
-            params={"exchange": CONSTANTS.EXCHANGE, "symbol": symbol, "l2Orderbook": "true"},
-            is_auth_required=True,
-            limit_id=CONSTANTS.ORDER_BOOK_PATH_URL,
-        )
+        return await self._connector._market_data_get(
+            CONSTANTS.ORDER_BOOK_PATH_URL, {"exchange": CONSTANTS.EXCHANGE, "symbol": symbol, "l2Orderbook": "true"})
 
     async def _order_book_snapshot(self, trading_pair: str) -> OrderBookMessage:
         try:

@@ -27,6 +27,23 @@ class CoinswitchPerpetualWebUtilsTests(IsolatedAsyncioWrapperTestCase):
         proxied = web_utils.build_api_factory(proxy_url="http://user:pass@127.0.0.1:3128")
         self.assertEqual("ProxyConnectionsFactory", type(proxied._connections_factory).__name__)
 
+    async def test_server_time_uses_the_given_connection(self):
+        connections = MagicMock()
+        rest = MagicMock()
+        rest.execute_request = AsyncMock(return_value={"serverTime": 7})
+        factory = MagicMock()
+        factory.get_rest_assistant = AsyncMock(return_value=rest)
+        with patch.object(web_utils, "build_api_factory_without_time_synchronizer_pre_processor",
+                          return_value=factory) as build:
+            self.assertEqual(7.0, await web_utils.get_current_server_time(connections_factory=connections))
+        self.assertIs(connections, build.call_args.kwargs["connections_factory"])
+
+    async def test_factory_time_provider_shares_the_proxied_connection(self):
+        proxied = web_utils.build_api_factory(proxy_url="http://127.0.0.1:3128")
+        with patch.object(web_utils, "get_current_server_time", AsyncMock(return_value=7.0)) as server:
+            await proxied._rest_pre_processors[0]._time_provider()
+        self.assertIs(proxied._connections_factory, server.call_args.kwargs["connections_factory"])
+
     def test_every_limit_id_is_declared(self):
         declared = {limit.limit_id for limit in CONSTANTS.RATE_LIMITS}
         for limit_id in (CONSTANTS.CREATE_ORDER_LIMIT_ID, CONSTANTS.CANCEL_ORDER_LIMIT_ID,

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from hummingbot.connector.derivative.coinswitch_perpetual import (
     coinswitch_perpetual_constants as CONSTANTS,
     coinswitch_perpetual_utils as utils,
+    coinswitch_perpetual_web_utils as web_utils,
 )
 from hummingbot.connector.derivative.coinswitch_perpetual.coinswitch_perpetual_derivative import (
     CoinswitchPerpetualDerivative,
@@ -19,14 +20,14 @@ from hummingbot.core.data_type.in_flight_order import OrderState
 BTCUSDT = {
     "symbol": "btc", "base_asset": "btc", "quote_asset": "usdt", "status": "TRADING", "type": "PERPETUAL_FUTURES",
     "min_leverage": "1", "max_leverage": "25", "leverage_step": 1, "min_base_quantity": "0.001",
-    "base_quantity_step_size": "0.001", "lot_size": "0.001", "quantity_precision": 3, "price_precision": 1,
+    "base_quantity_step_size": "0.001", "lot_size": "0.001", "quantity_precision": 3, "price_precision": 2,
     "tick_size": 1, "max_market_base_quantity": "119", "max_base_quantity": "952", "risk_limit": "1000000",
     "maint_margin_rate": "0.56", "taker_fee_rate": "0.00065", "maker_fee_rate": "0.00024", "liq_fee_rate": "0.0075",
     "quote_asset_precision": 1,
 }
 DOGEUSDT = {**BTCUSDT, "symbol": "doge", "base_asset": "doge", "max_leverage": "50", "min_base_quantity": "1",
             "base_quantity_step_size": "1", "lot_size": "1", "quantity_precision": 0, "price_precision": 5,
-            "maker_fee_rate": "0.0002", "taker_fee_rate": "0.0005"}
+            "tick_size": 5, "quote_asset_precision": 5, "maker_fee_rate": "0.0002", "taker_fee_rate": "0.0005"}
 INSTRUMENT_INFO = {"data": {
     "BTCUSDT": BTCUSDT,
     "DOGEUSDT": DOGEUSDT,
@@ -161,6 +162,23 @@ class CoinswitchPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual("ProxyConnectionsFactory",
                          type(exchange._web_assistants_factory._connections_factory).__name__)
 
+    async def test_server_time_uses_the_connector_connection(self):
+        exchange = CoinswitchPerpetualDerivative(
+            coinswitch_perpetual_api_key="", coinswitch_perpetual_api_secret="",
+            coinswitch_perpetual_proxy_url="http://127.0.0.1:3128", trading_pairs=[], trading_required=False)
+        self.assertIs(exchange._connections_factory, exchange._web_assistants_factory._connections_factory)
+        self.assertEqual("ProxyConnectionsFactory", type(exchange._connections_factory).__name__)
+        with patch.object(web_utils, "get_current_server_time", AsyncMock(return_value=1719905777483.0)) as server:
+            await exchange._update_time_synchronizer()
+        self.assertIs(exchange._connections_factory, server.call_args.kwargs["connections_factory"])
+
+        # The synchronizer logs a failed time request itself; anything it raises is passed on (or not) as in the base.
+        exchange._time_synchronizer.update_server_time_offset_with_time_provider = AsyncMock(side_effect=IOError("x"))
+        with patch.object(web_utils, "get_current_server_time", MagicMock()):
+            await exchange._update_time_synchronizer(pass_on_non_cancelled_error=True)
+            with self.assertRaises(IOError):
+                await exchange._update_time_synchronizer()
+
     async def test_stop_network_closes_the_proxy_session(self):
         exchange = CoinswitchPerpetualDerivative(
             coinswitch_perpetual_api_key="", coinswitch_perpetual_api_secret="",
@@ -203,6 +221,54 @@ class CoinswitchPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
         kwargs = self.exchange._api_get.call_args.kwargs
         self.assertEqual({"exchange": "EXCHANGE_2"}, kwargs["params"])
         self.assertTrue(kwargs["is_auth_required"])
+
+    async def test_market_data_401_is_retried_after_the_cache_expires(self):
+        # A signed market-data call can be served someone else's cached 401 for up to a second.
+        self.exchange._auth = MagicMock(has_credentials=True)
+        self.exchange._sleep = AsyncMock()
+        self.exchange._api_get = AsyncMock(side_effect=[self._error(401, '{"message":"Invalid access"}'),
+                                                        INSTRUMENT_INFO])
+        self.assertIs(INSTRUMENT_INFO, await self.exchange._make_trading_rules_request())
+        self.assertEqual(2, self.exchange._api_get.await_count)
+        self.exchange._sleep.assert_awaited_once_with(CONSTANTS.CACHED_401_RETRY_DELAY)
+        kwargs = self.exchange._api_get.call_args.kwargs
+        self.assertEqual((CONSTANTS.INSTRUMENT_INFO_PATH_URL, {"exchange": "EXCHANGE_2"}, True),
+                         (kwargs["path_url"], kwargs["params"], kwargs["is_auth_required"]))
+        self.assertEqual(CONSTANTS.INSTRUMENT_INFO_PATH_URL, kwargs["limit_id"])
+
+    async def test_market_data_401_gives_up_after_the_retries(self):
+        self.exchange._auth = MagicMock(has_credentials=True)
+        self.exchange._sleep = AsyncMock()
+        self.exchange._api_get = AsyncMock(side_effect=self._error(401, '{"message":"Invalid access"}'))
+        with self.assertRaises(IOError):
+            await self.exchange._market_data_get(CONSTANTS.TICKER_PATH_URL, {"exchange": "EXCHANGE_2"})
+        self.assertEqual(CONSTANTS.CACHED_401_RETRIES + 1, self.exchange._api_get.await_count)
+
+    async def test_market_data_other_errors_and_keyless_401_are_not_retried(self):
+        self.exchange._sleep = AsyncMock()
+        self.exchange._auth = MagicMock(has_credentials=True)
+        self.exchange._api_get = AsyncMock(side_effect=self._error(500))
+        with self.assertRaises(IOError):
+            await self.exchange._market_data_get(CONSTANTS.TICKER_PATH_URL, {"exchange": "EXCHANGE_2"})
+        self.assertEqual(1, self.exchange._api_get.await_count)
+
+        # Without keys the 401 is CoinSwitch's real answer; retrying would only cache more of them.
+        self.exchange._auth = MagicMock(has_credentials=False)
+        self.exchange._api_get = AsyncMock(side_effect=self._error(401))
+        with self.assertRaises(IOError):
+            await self.exchange._market_data_get(CONSTANTS.TICKER_PATH_URL, {"exchange": "EXCHANGE_2"})
+        self.assertEqual(1, self.exchange._api_get.await_count)
+        self.exchange._sleep.assert_not_awaited()
+
+    async def test_ticker_and_all_pairs_ticker_retry_a_cached_401(self):
+        self.exchange._auth = MagicMock(has_credentials=True)
+        self.exchange._sleep = AsyncMock()
+        cached = self._error(401, '{"message":"Invalid access"}')
+        self.exchange._api_get = AsyncMock(side_effect=[cached, {"data": {"EXCHANGE_2": {"mark_price": "1"}}}])
+        self.assertEqual({"mark_price": "1"}, await self.exchange._request_ticker(self.trading_pair))
+        self.exchange._api_get = AsyncMock(side_effect=[cached, cached, {"data": {"BTCUSDT": {"last_price": "1"}}}])
+        self.assertEqual([{"last_price": "1", "symbol": "BTCUSDT"}], await self.exchange.get_all_pairs_prices())
+        self.assertEqual(3, self.exchange._sleep.await_count)
 
     async def test_fee_estimates_use_the_contract_rates(self):
         await self._load_rules()
@@ -563,8 +629,15 @@ class CoinswitchPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
         self.exchange._apply_positions(self.trading_pair, {"data": []})
         self.assertEqual({}, self.exchange.account_positions)
 
+        # A flat account: CoinSwitch answers a message and no data. A position still held is removed.
+        self.exchange._apply_positions(self.trading_pair, _position())
+        self.exchange._apply_positions(self.trading_pair, {"message": "There are no open Positions"})
+        self.assertEqual({}, self.exchange.account_positions)
+
         with self.assertRaises(IOError):
             self.exchange._apply_positions(self.trading_pair, {"message": "Input symbol is missing"})
+        with self.assertRaises(IOError):
+            self.exchange._apply_positions(self.trading_pair, None)
 
     async def test_update_positions_is_one_call_per_pair(self):
         exchange = self._make_exchange(["BTC-USDT", "DOGE-USDT"])
@@ -573,6 +646,23 @@ class CoinswitchPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
         expected = [{"exchange": "EXCHANGE_2", "symbol": "BTCUSDT"}, {"exchange": "EXCHANGE_2", "symbol": "DOGEUSDT"}]
         self.assertEqual(expected, [call.kwargs["params"] for call in exchange._api_get.call_args_list])
         self.assertEqual(["BTC-USDT"], [p.trading_pair for p in exchange.account_positions.values()])
+
+    async def test_user_stream_clears_a_closed_position_without_errors(self):
+        self.exchange._apply_positions(self.trading_pair, _position())
+        queue = asyncio.Queue()
+        queue.put_nowait({"channel": "positions", "trading_pair": self.trading_pair,
+                          "data": {"message": "There are no open Positions"}})
+        self.exchange._user_stream_tracker._user_stream = queue
+        self.exchange._sleep = AsyncMock()
+
+        task = asyncio.ensure_future(self.exchange._user_stream_event_listener())
+        for _ in range(20):
+            await asyncio.sleep(0)
+        task.cancel()
+        await self._settle()
+
+        self.assertEqual({}, self.exchange.account_positions)
+        self.exchange._sleep.assert_not_awaited()   # the listener sleeps only after an error
 
     async def test_only_oneway_mode(self):
         self.assertEqual((True, ""), await self.exchange._trading_pair_position_mode_set(PositionMode.ONEWAY, "X"))
@@ -657,7 +747,8 @@ class CoinswitchPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual((0, Decimal("-1"), Decimal("-1")),
                          await self.exchange._fetch_last_fee_payment(self.trading_pair))
         params = self.exchange._api_get.call_args.kwargs["params"]
-        self.assertEqual({"exchange": "EXCHANGE_2", "symbol": "BTCUSDT", "type": "funding fee", "limit": 20}, params)
+        # The live API refuses the documented "funding fee" (HTTP 500, enum); it takes FUNDING_FEE.
+        self.assertEqual({"exchange": "EXCHANGE_2", "symbol": "BTCUSDT", "type": "FUNDING_FEE", "limit": 20}, params)
 
         # Nothing new: no payment.
         self.assertEqual(0, (await self.exchange._fetch_last_fee_payment(self.trading_pair))[0])
@@ -676,6 +767,11 @@ class CoinswitchPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
     async def _funding_info(self):
         self.exchange._api_get = AsyncMock(return_value=TICKER)
         return await self.exchange.build_funding_info(self.trading_pair)
+
+    async def test_no_funding_transactions_message_is_no_payment(self):
+        # Live answer when the account has no FUNDING_FEE rows: a message and no data.
+        self.exchange._api_get = AsyncMock(return_value={"message": "There are no transactions in the given time frame"})
+        self.assertEqual((0, Decimal("-1"), Decimal("-1")), await self.exchange._fetch_last_fee_payment(self.trading_pair))
 
     async def test_funding_payment_rows_with_a_time_field(self):
         rows = [{"transaction_id": "t1", "symbol": "BTCUSDT", "type": "FUNDING_FEE", "amount": "-0.05",

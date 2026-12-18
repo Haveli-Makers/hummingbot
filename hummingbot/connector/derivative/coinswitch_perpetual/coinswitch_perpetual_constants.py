@@ -93,9 +93,23 @@ INSTRUMENT_STATUS_TRADING = "TRADING"
 INSTRUMENT_TYPE_PERPETUAL = "PERPETUAL_FUTURES"
 
 TRANSACTION_TYPE_FUNDING_FEE = "FUNDING_FEE"
-# The transactions endpoint documents lowercase, spaced filter values ("funding
-# fee") while rows carry FUNDING_FEE; rows are filtered locally as well.
-TRANSACTION_FILTER_FUNDING_FEE = "funding fee"
+# The docs show lowercase, spaced filter values ("funding fee"), but the live API
+# refuses them (HTTP 500 "invalid input value for enum user_transaction_type"):
+# the filter takes the same uppercase value the rows carry. Rows are filtered
+# locally as well.
+TRANSACTION_FILTER_FUNDING_FEE = TRANSACTION_TYPE_FUNDING_FEE
+
+# Market data (instrument info, tickers, order book) sits behind Cloudflare's cache:
+# "Cache-Control: public, max-age=1", keyed by URL only and shared by every caller.
+# Another user's unsigned call leaves a 401 there, and a signed call can be served
+# that 401 for up to a second (seen live on 9 and 18 Dec 2026). A signed market-data
+# 401 is therefore retried after the cached answer has expired.
+CACHED_401_RETRY_DELAY = 1.1
+CACHED_401_RETRIES = 2
+
+# A flat account's positions call answers HTTP 200 {"message": "There are no open
+# Positions"} with no "data"; matched in lowercase.
+NO_OPEN_POSITIONS_MESSAGE = "no open positions"
 
 # Order status values. PARTIALLY_EXECUTED is TERMINAL on futures (the unfilled
 # remainder is no longer working), unlike spot; it is resolved in the connector,

@@ -54,10 +54,16 @@ class CoinswitchPerpetualUtilsTests(TestCase):
         pepe = {**BTCUSDT, "symbol": "pepe", "base_asset": "pepe"}
         self.assertEqual(("1000PEPE", "USDT"), utils.base_and_quote("1000PEPEUSDT", pepe))
 
-    def test_price_increment_is_tick_size_at_price_precision(self):
-        self.assertEqual(Decimal("0.01"), utils.price_increment(BTCUSDT))
-        self.assertEqual(Decimal("0.05"), utils.price_increment({"price_precision": 2, "tick_size": 5}))
-        self.assertEqual(Decimal("0.00001"), utils.price_increment({"price_precision": 5, "tick_size": 1}))
+    def test_price_increment_is_ten_to_the_minus_tick_size(self):
+        # Live shapes (tick_size | price_precision | quote_asset_precision): BTCUSDT 1|2|1 trades in 0.1 steps.
+        self.assertEqual(Decimal("0.1"), utils.price_increment(BTCUSDT))
+        self.assertEqual(Decimal("0.01"), utils.price_increment({"tick_size": 2, "price_precision": 3}))   # SOLUSDT
+        self.assertEqual(Decimal("1E-8"), utils.price_increment({"tick_size": "8", "price_precision": 8}))
+        self.assertEqual(Decimal("1"), utils.price_increment({"tick_size": 0, "price_precision": 0}))      # YFIUSDT
+        # Fallbacks: quote_asset_precision, then price_precision; a non-integer tick_size is not a decimal count.
+        self.assertEqual(Decimal("0.0001"), utils.price_increment({"quote_asset_precision": 4, "price_precision": 5}))
+        self.assertEqual(Decimal("0.00001"), utils.price_increment({"price_precision": 5}))
+        self.assertEqual(Decimal("0.001"), utils.price_increment({"tick_size": "0.5", "quote_asset_precision": 3}))
         self.assertEqual(Decimal("1"), utils.price_increment({}))
 
     def test_quantity_increment(self):

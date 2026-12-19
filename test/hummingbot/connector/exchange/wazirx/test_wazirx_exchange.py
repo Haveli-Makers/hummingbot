@@ -1153,12 +1153,12 @@ class WazirxExchangeApiKeyRotationTests(IsolatedAsyncioWrapperTestCase):
     def is_logged(self, log_level: str, fragment: str) -> bool:
         return any(record.levelname == log_level and fragment in record.getMessage() for record in self.log_records)
 
-    async def fake_send(self, auth, method, url, params):
+    async def fake_send(self, auth, method, url, params, params_in_query=False):
         self.sent.append((auth.api_key, method, url))
         return self.responses.pop(0)
 
     def fake_send_by_key(self, outcomes):
-        async def send(auth, method, url, params):
+        async def send(auth, method, url, params, params_in_query=False):
             self.sent.append((auth.api_key, method, url))
             outcome = outcomes.get(auth.api_key, (200, None, []))
             if isinstance(outcome, Exception):
@@ -1371,7 +1371,7 @@ class WazirxExchangeApiKeyRotationTests(IsolatedAsyncioWrapperTestCase):
     async def test_concurrent_recv_window_errors_resync_the_clock_once(self):
         outcomes = [(400, None, '{"code":2098}'), (400, None, '{"code":2098}'), (200, None, []), (200, None, [])]
 
-        async def send(auth, method, url, params):
+        async def send(auth, method, url, params, params_in_query=False):
             await asyncio.sleep(0)
             return outcomes.pop(0)
 
@@ -1453,8 +1453,8 @@ class WazirxExchangeApiKeyRotationTests(IsolatedAsyncioWrapperTestCase):
         request = rest_assistant.call.call_args.kwargs["request"]
         self.assertEqual(CONSTANTS.SIGNED_REQUEST_TIMEOUT, rest_assistant.call.call_args.kwargs["timeout"])
         self.assertEqual(RESTMethod.GET, request.method)
-        self.assertTrue(request.url.startswith(f"{url}?orderId=7&recvWindow=60000&timestamp="))
-        self.assertIn("&signature=", request.url)
+        self.assertTrue(str(request.url).startswith(f"{url}?orderId=7&recvWindow=60000&timestamp="))
+        self.assertIn("&signature=", str(request.url))
         self.assertIsNone(request.data)
         self.assertFalse(request.is_auth_required)
         self.assertEqual("k1", request.headers["X-Api-Key"])

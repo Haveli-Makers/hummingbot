@@ -11,6 +11,10 @@ from hummingbot.connector.exchange.wazirx.wazirx_auth import WazirxAuth
 from hummingbot.core.api_throttler.data_types import RateLimit
 
 
+class WazirxRequestNotSentError(IOError):
+    """The pool refused to send a signed request (IP-ban pause, or every key resting), so WazirX never got it."""
+
+
 class WazirxApiKeyPool:
     """
     Rotates signed requests across the API keys of one WazirX account, keeping each key
@@ -63,6 +67,13 @@ class WazirxApiKeyPool:
     def pause(self, seconds: float):
         self._paused_until = max(self._paused_until, self._time() + seconds)
 
+    def raise_if_paused(self):
+        """Raises while signed requests are paused after an IP ban, which covers keys outside the pool too."""
+        left = self._paused_until - self._time()
+        if left > 0:
+            raise WazirxRequestNotSentError(
+                f"WazirX signed requests are paused for {left:.0f}s after an IP ban (HTTP 418).")
+
     async def acquire(self, limit_id: str, index: Optional[int] = None) -> int:
         """
         Returns the key to use for the next request on ``limit_id`` (or the pinned ``index``), waiting while
@@ -76,17 +87,15 @@ class WazirxApiKeyPool:
             await asyncio.sleep(wait)
 
     def _try_acquire(self, limit_id: str, index: Optional[int]) -> Tuple[Optional[int], float]:
+        self.raise_if_paused()
         now = self._time()
-        if now < self._paused_until:
-            raise IOError(
-                f"WazirX signed requests are paused for {self._paused_until - now:.0f}s after an IP ban (HTTP 418).")
-
         candidates = [index] if index is not None else self._active
         rest_left = {i: self._rest_until.get((i, limit_id), 0) - now for i in candidates}
         ready = [i for i in candidates if rest_left[i] <= 0]
         waits = [left for left in rest_left.values() if left > 0]
         if not ready and min(waits) > CONSTANTS.MAX_REST_WAIT:
-            raise IOError(f"Every WazirX API key is rate limited on {limit_id}; retry in {min(waits):.1f}s.")
+            raise WazirxRequestNotSentError(
+                f"Every WazirX API key is rate limited on {limit_id}; retry in {min(waits):.1f}s.")
 
         rate_limit = self._rate_limits.get(limit_id)
         first = self._next_index.get(limit_id, 0)

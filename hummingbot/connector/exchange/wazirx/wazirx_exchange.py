@@ -229,7 +229,13 @@ class WazirxExchange(ExchangePyBase):
             connector=self,
             api_factory=self._web_assistants_factory,
             domain=self._domain,
+            auth_provider=self._user_stream_auth,
         )
+
+    def _user_stream_auth(self) -> WazirxAuth:
+        """The key the account stream mints its auth_key with: the first key still in rotation, so a key WazirX
+        rejected isn't kept for it."""
+        return self._key_pool.auth(self._key_pool.active_indexes[0])
 
     async def _wazirx_request(
         self,
@@ -664,15 +670,19 @@ class WazirxExchange(ExchangePyBase):
                                 token=fee_token,
                             )],
                         )
+                        fill_base = Decimal(str(data.get("q") or "0"))
+                        fill_price = Decimal(str(data.get("p") or "0"))
+                        # `w` is the trade's quote amount; without it, base × price is.
+                        fill_quote = Decimal(str(data.get("w") or "0")) or fill_base * fill_price
                         trade_update = TradeUpdate(
                             trade_id=str(data.get("t", "")),
                             client_order_id=tracked_order.client_order_id,
                             exchange_order_id=exchange_order_id or tracked_order.exchange_order_id,
                             trading_pair=tracked_order.trading_pair,
                             fee=fee,
-                            fill_base_amount=Decimal(str(data.get("q") or "0")),
-                            fill_quote_amount=Decimal(str(data.get("w") or "0")),
-                            fill_price=Decimal(str(data.get("p") or "0")),
+                            fill_base_amount=fill_base,
+                            fill_quote_amount=fill_quote,
+                            fill_price=fill_price,
                             fill_timestamp=float(data.get("E") or 0) / 1000,
                         )
                         self._order_tracker.process_trade_update(trade_update)
@@ -708,7 +718,7 @@ class WazirxExchange(ExchangePyBase):
         if delta <= Decimal("0"):
             return  # ownTrade already delivered everything — nothing outstanding
 
-        avg_price = self._terminal_average_price(tracked_order, data)
+        fill_price = self._outstanding_fill_price(tracked_order, data, filled_total, delta)
         fee_pct = self.estimate_fee_pct(tracked_order.order_type is OrderType.LIMIT_MAKER)
         fee = TradeFeeBase.new_spot_fee(
             fee_schema=self.trade_fee_schema(),
@@ -728,8 +738,8 @@ class WazirxExchange(ExchangePyBase):
             trading_pair=tracked_order.trading_pair,
             fee=fee,
             fill_base_amount=delta,
-            fill_quote_amount=delta * avg_price,
-            fill_price=avg_price,
+            fill_quote_amount=delta * fill_price,
+            fill_price=fill_price,
             fill_timestamp=float(data.get("E") or data.get("O") or 0) / 1000,
         ))
         # Forget orders the tracker no longer holds: no trade can reach them any more.
@@ -744,21 +754,43 @@ class WazirxExchange(ExchangePyBase):
         than the limit, and within a factor of two of it. Anything else means ``v`` isn't the
         average price the docs describe, so the limit is recorded instead, with a warning.
         """
-        limit = Decimal(str(data.get("p") or "0"))
-        if limit <= Decimal("0"):
-            limit = tracked_order.price
+        limit = self._order_update_limit(tracked_order, data)
         average = Decimal(str(data.get("v") or "0"))
-        if tracked_order.trade_type is TradeType.BUY:
-            plausible = limit / 2 < average <= limit
-        else:
-            plausible = limit <= average < limit * 2
-        if plausible:
+        if self._can_fill_at(tracked_order, limit, average):
             return average
         self.logger().warning(
             f"WazirX orderUpdate for {tracked_order.client_order_id} gives average price v={data.get('v')!r}, "
             f"which a {tracked_order.trade_type.name} limited at {limit} can't fill at; recording the fill at "
             f"the limit price instead.")
         return limit
+
+    def _outstanding_fill_price(self, tracked_order: InFlightOrder, data: Dict[str, Any],
+                                filled_total: Decimal, outstanding: Decimal) -> Decimal:
+        """
+        Price of the part of a terminal ``orderUpdate`` not recorded yet. ``v`` averages over everything the order
+        filled, including fills ``ownTrade`` already recorded at their own prices, so the outstanding part's price
+        is what that average implies for it: (z × v − quote already recorded) / outstanding. Where that can't be a
+        real fill price, the average itself is used.
+        """
+        average = self._terminal_average_price(tracked_order, data)
+        if tracked_order.executed_amount_base <= Decimal("0"):
+            return average
+        price = (filled_total * average - tracked_order.executed_amount_quote) / outstanding
+        if self._can_fill_at(tracked_order, self._order_update_limit(tracked_order, data), price):
+            return price
+        return average
+
+    @staticmethod
+    def _order_update_limit(tracked_order: InFlightOrder, data: Dict[str, Any]) -> Decimal:
+        limit = Decimal(str(data.get("p") or "0"))
+        return limit if limit > Decimal("0") else tracked_order.price
+
+    @staticmethod
+    def _can_fill_at(tracked_order: InFlightOrder, limit: Decimal, price: Decimal) -> bool:
+        """At or better than the limit, and within a factor of two of it."""
+        if tracked_order.trade_type is TradeType.BUY:
+            return limit / 2 < price <= limit
+        return limit <= price < limit * 2
 
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
         trade_updates: List[TradeUpdate] = []

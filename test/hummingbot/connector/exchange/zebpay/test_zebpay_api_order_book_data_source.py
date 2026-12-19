@@ -111,6 +111,15 @@ class ZebpayOrderBookDataSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["4", "5"], await self._poll_trade_prices([t5, t4, t3, t2]))
         self.assertEqual([], await self._poll_trade_prices([t5, t4, t3, t2]))
 
+    async def test_trades_without_a_timestamp_or_id_are_not_frozen_out(self):
+        # They all share one sort key, so a strict "newer than the last key" never passed another.
+        def bare(price):
+            return {"price": price, "amount": "0.0001", "side": "buy"}
+
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(["2"], await self._poll_trade_prices([bare("2"), bare("1")]))
+        self.assertEqual(["3"], await self._poll_trade_prices([bare("3"), bare("2"), bare("1")]))
+
 
 class ZebpayOrderBookPollConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     """

@@ -19,7 +19,7 @@ from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderUpdate, TradeUpdate
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.data_type.trade_fee import DeductedFromReturnsTradeFee, TokenAmount, TradeFeeBase
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
@@ -50,6 +50,11 @@ class CoindcxExchange(ExchangePyBase):
     # stream, as it couldn't be told apart from the same fill read from REST: REST is read for it the same way.
     STREAM_FILL_REST_ATTEMPTS = 3
     STREAM_FILL_REST_DELAY = 0.5
+    # A trade history read returns at most TRADE_HISTORY_PAGE_SIZE trades, the newest first. An account can make more
+    # trades than that between two reads (while the user stream is up the fill check runs every 2 minutes), so the
+    # older pages are read too, back to the start of the request's window, up to TRADE_HISTORY_MAX_PAGES pages.
+    TRADE_HISTORY_PAGE_SIZE = 100
+    TRADE_HISTORY_MAX_PAGES = 10
     # A failed network check (a REST call every 10 s) makes hummingbot stop and restart all of the connector's
     # networking: both streams, the order books and every polling loop. Through a proxy a single call can fail now and
     # then (28 Nov 2026: three restarts in three minutes), so while connected, a failure is reported only once this many
@@ -667,6 +672,21 @@ class CoindcxExchange(ExchangePyBase):
                 self.logger().error("Unexpected error in user stream listener loop.", exc_info=True)
                 await self._sleep(5.0)
 
+    @staticmethod
+    def _order_state_from_status(status: str, tracked_order: InFlightOrder) -> OrderState:
+        """
+        Maps a CoinDCX order status to an OrderState, never moving an order back to PENDING_CREATE.
+
+        The user stream can deliver an "init" update after the create request has already marked
+        the order OPEN. Accepting it puts the order back in PENDING_CREATE, and the "open" update
+        that follows fires a second order-created event (the markets recorder then fails with a
+        duplicate Order.id).
+        """
+        new_state = CONSTANTS.ORDER_STATE.get(status, tracked_order.current_state)
+        if new_state == OrderState.PENDING_CREATE and tracked_order.current_state != OrderState.PENDING_CREATE:
+            return tracked_order.current_state
+        return new_state
+
     async def _process_order_update(self, order_data: Dict[str, Any]):
         """
         Processes an order update message from the user stream.
@@ -683,7 +703,7 @@ class CoindcxExchange(ExchangePyBase):
         if tracked_order is not None:
             client_order_id = tracked_order.client_order_id
             status = order_data.get("status", "")
-            new_state = CONSTANTS.ORDER_STATE.get(status, tracked_order.current_state)
+            new_state = self._order_state_from_status(status, tracked_order)
             # Milliseconds per CoinDCX's docs, which also show ISO text for the same field elsewhere.
             update_time = coindcx_utils.timestamp_in_seconds(order_data.get("updated_at"))
 
@@ -834,8 +854,8 @@ class CoindcxExchange(ExchangePyBase):
             fill_timestamp=fill_time or self._time_synchronizer.time(),
         )
 
-    @staticmethod
-    def _trade_history_request(orders: List[InFlightOrder], symbol: Optional[str] = None) -> Dict[str, Any]:
+    @classmethod
+    def _trade_history_request(cls, orders: List[InFlightOrder], symbol: Optional[str] = None) -> Dict[str, Any]:
         """
         A trade history request for these orders' fills: the newest first, from a minute before the oldest of them
         was created. CoinDCX returns the oldest trades first unless asked otherwise, so on an account with many trades
@@ -845,7 +865,7 @@ class CoindcxExchange(ExchangePyBase):
         Such a time is left out rather than failing the whole request; with no lower bound the newest trades still
         come first.
         """
-        request: Dict[str, Any] = {"limit": 100, "sort": "desc"}
+        request: Dict[str, Any] = {"limit": cls.TRADE_HISTORY_PAGE_SIZE, "sort": "desc"}
         created = [order.creation_timestamp for order in orders
                    if order.creation_timestamp and math.isfinite(order.creation_timestamp)]
         if created:
@@ -853,6 +873,46 @@ class CoindcxExchange(ExchangePyBase):
         if symbol:
             request["symbol"] = symbol
         return request
+
+    async def _trade_history(self, orders: List[InFlightOrder], symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        """
+        The account's trades that can be fills of these orders (see _trade_history_request), the newest first.
+
+        A full page is followed by the next older one, read up to the oldest trade so far (to_timestamp), until a page
+        is short or reaches the window's start; see TRADE_HISTORY_MAX_PAGES. A trade on the edge of two pages is kept
+        once. Without a window start (no order has a creation time) only one page is read.
+        """
+        request = self._trade_history_request(orders, symbol)
+        trades: List[Dict[str, Any]] = []
+        seen_trade_ids = set()
+        for _ in range(self.TRADE_HISTORY_MAX_PAGES):
+            page = await self._api_post(
+                path_url=CONSTANTS.TRADE_HISTORY_ACCOUNT_PATH_URL,
+                data=dict(request),
+                is_auth_required=True
+            )
+            page = page if isinstance(page, list) else []
+            for trade in page:
+                trade_id = str(trade.get("id", ""))
+                if trade_id and trade_id in seen_trade_ids:
+                    continue
+                seen_trade_ids.add(trade_id)
+                trades.append(trade)
+            if len(page) < request["limit"] or "from_timestamp" not in request:
+                return trades
+            times = [coindcx_utils.timestamp_in_seconds(trade.get("timestamp")) for trade in page]
+            if None in times:
+                break
+            oldest_ms = round(min(times) * 1000)
+            if oldest_ms <= request["from_timestamp"]:
+                return trades
+            if "to_timestamp" in request and oldest_ms + 1 >= request["to_timestamp"]:
+                break  # a whole page within one millisecond: the next read would return the same page
+            request["to_timestamp"] = oldest_ms + 1
+        self.logger().warning(
+            f"CoinDCX has more trades{f' of {symbol}' if symbol else ''} since {request['from_timestamp']} (ms) than "
+            f"this check reads ({len(trades)}); fills among the older ones are not read this time.")
+        return trades
 
     async def _sync_after_user_stream_gap(self):
         """
@@ -900,13 +960,9 @@ class CoindcxExchange(ExchangePyBase):
             self._last_trades_poll_coindcx_timestamp = self._time_synchronizer.time()
 
             try:
-                trades = await self._api_post(
-                    path_url=CONSTANTS.TRADE_HISTORY_ACCOUNT_PATH_URL,
-                    data=self._trade_history_request(fillable),
-                    is_auth_required=True
-                )
+                trades = await self._trade_history(fillable)
                 trades_by_order_id: Dict[str, List[Dict[str, Any]]] = {}
-                for trade in trades if isinstance(trades, list) else []:
+                for trade in trades:
                     trades_by_order_id.setdefault(str(trade.get("order_id", "")), []).append(trade)
                 for tracked_order in fillable:
                     for trade in trades_by_order_id.get(tracked_order.exchange_order_id, []):
@@ -929,15 +985,11 @@ class CoindcxExchange(ExchangePyBase):
         """
         try:
             symbol = await self.exchange_symbol_associated_to_pair(trading_pair=order.trading_pair)
-            trades = await self._api_post(
-                path_url=CONSTANTS.TRADE_HISTORY_ACCOUNT_PATH_URL,
-                data=self._trade_history_request([order], symbol),
-                is_auth_required=True
-            )
+            trades = await self._trade_history([order], symbol)
         except Exception as e:
             self.logger().error(f"Error fetching trades for order: {e}")
             return []
-        return [self._trade_update_from_rest(order, trade) for trade in (trades if isinstance(trades, list) else [])
+        return [self._trade_update_from_rest(order, trade) for trade in trades
                 if str(trade.get("order_id", "")) == exchange_order_id]
 
     async def get_all_account_trades(self, start_time: Optional[int] = None,
@@ -1043,7 +1095,7 @@ class CoindcxExchange(ExchangePyBase):
             is_auth_required=True)
 
         status = updated_order_data.get("status", "")
-        new_state = CONSTANTS.ORDER_STATE.get(status, tracked_order.current_state)
+        new_state = self._order_state_from_status(status, tracked_order)
         update_time = coindcx_utils.timestamp_in_seconds(updated_order_data.get("updated_at"))
 
         order_update = OrderUpdate(

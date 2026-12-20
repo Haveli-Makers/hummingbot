@@ -66,6 +66,8 @@ BACKOFF_MAX_SECONDS = 30.0
 RATE_LIMIT_COOLDOWN_BASE_SECONDS = 10.0
 RATE_LIMIT_COOLDOWN_MAX_SECONDS = 120.0
 MAX_RATE_LIMIT_STRIKES = 6
+MAX_TRANSIENT_STRIKES = 12
+RUN_DEADLINE_MARGIN_SECONDS = 120
 METADATA_CACHE_MAX_ENTRIES = 32
 MAX_FAILURES_IN_RESULT = 200
 KEEP_CSV_FILES = 100
@@ -375,8 +377,11 @@ class _ConnectorBudget:
         self.stop_reason: Optional[str] = None
         self.rate_limit_strikes = 0
         self.rate_limited_responses = 0
+        self.transient_strikes = 0
         self._cooldown_until = 0.0
         self._attach_warning_logged = False
+        self._unexpected_error_logged = False
+        self._http_error_logged = False
 
     def attach(self, candle: CandlesBase):
         factory = getattr(candle, "_api_factory", None)
@@ -411,8 +416,42 @@ class _ConnectorBudget:
                 return
             await asyncio.sleep(remaining)
 
+    def cooling_down(self) -> bool:
+        return time.monotonic() < self._cooldown_until
+
     def on_success(self):
         self.rate_limit_strikes = 0
+        self.transient_strikes = 0
+
+    def on_response(self):
+        """The exchange answered (even if with an error), so it is not down."""
+        self.transient_strikes = 0
+
+    def on_transient_failure(self, error: str):
+        self.transient_strikes += 1
+        if self.transient_strikes >= MAX_TRANSIENT_STRIKES:
+            self.stop(f"stopped calling {self.connector}: {self.transient_strikes} requests in a row timed out or "
+                      f"got a server error (last: {error}); the exchange may be down, try again later")
+
+    def log_permanent_failure(self, trading_pair: str, exc: BaseException, status: Optional[int]):
+        """
+        Logs the first permanent failure of each kind per exchange in full (an unexpected one with its
+        traceback), and later ones at debug level so a feed bug doesn't log once per pair.
+        """
+        if status is None:
+            first, self._unexpected_error_logged = not self._unexpected_error_logged, True
+            message = f"{self.connector} ({trading_pair}): unexpected error fetching candles: {_short_error(exc)}"
+            if first:
+                logger.error(message + " (later ones for this exchange are logged at debug level)", exc_info=exc)
+            else:
+                logger.debug(message, exc_info=exc)
+        else:
+            first, self._http_error_logged = not self._http_error_logged, True
+            message = f"{self.connector} ({trading_pair}): HTTP {status} fetching candles: {_short_error(exc)}"
+            if first:
+                logger.warning(message + " (later ones for this exchange are logged at debug level)")
+            else:
+                logger.debug(message)
 
     def on_rate_limited(self):
         self.rate_limited_responses += 1
@@ -651,16 +690,20 @@ async def _fetch_pair(budget: _ConnectorBudget, global_semaphore: asyncio.Semaph
                       months: List[Tuple[int, int, str]]) -> List[VolumeResult]:
     transient_attempts = 0
     rate_limit_retries = 0
-    last_error = "unknown error"
     while True:
         if budget.stop_reason:
             return _error_results(connector_name, trading_pair, months, budget.stop_reason)
         await budget.wait_for_cooldown()
-        if budget.stop_reason:
-            return _error_results(connector_name, trading_pair, months, budget.stop_reason)
 
         async with budget.semaphore:
+            await budget.wait_for_cooldown()
+            if budget.stop_reason:
+                return _error_results(connector_name, trading_pair, months, budget.stop_reason)
             async with global_semaphore:
+                if budget.stop_reason:
+                    return _error_results(connector_name, trading_pair, months, budget.stop_reason)
+                if budget.cooling_down():
+                    continue 
                 try:
                     results = await asyncio.wait_for(
                         fetch_connector_volumes(connector_name, trading_pair, months, budget),
@@ -671,12 +714,20 @@ async def _fetch_pair(budget: _ConnectorBudget, global_semaphore: asyncio.Semaph
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    kind, status = _classify(exc)
-                    last_error = (f"timed out after {PAIR_TIMEOUT_SECONDS}s"
-                                  if isinstance(exc, asyncio.TimeoutError) and not str(exc)
-                                  else _short_error(exc))
+                    error = exc
 
-        if kind in (NO_DATA, PERMANENT):
+        kind, status = _classify(error)
+        last_error = (f"timed out after {PAIR_TIMEOUT_SECONDS}s"
+                      if isinstance(error, asyncio.TimeoutError) and not str(error)
+                      else _short_error(error))
+
+        if kind == NO_DATA:
+            budget.on_response()
+            return _error_results(connector_name, trading_pair, months, last_error)
+        if kind == PERMANENT:
+            if status is not None:
+                budget.on_response()
+            budget.log_permanent_failure(trading_pair, error, status)
             return _error_results(connector_name, trading_pair, months, last_error)
         if kind == BLOCKED:
             budget.stop(f"stopped calling {connector_name}: the exchange refused access (HTTP {status}), "
@@ -691,6 +742,9 @@ async def _fetch_pair(budget: _ConnectorBudget, global_semaphore: asyncio.Semaph
             continue
 
         transient_attempts += 1
+        budget.on_transient_failure(last_error)
+        if budget.stop_reason:
+            return _error_results(connector_name, trading_pair, months, budget.stop_reason)
         if transient_attempts >= MAX_TRANSIENT_ATTEMPTS:
             return _error_results(connector_name, trading_pair, months,
                                   f"gave up after {transient_attempts} attempts: {last_error}")
@@ -698,7 +752,8 @@ async def _fetch_pair(budget: _ConnectorBudget, global_semaphore: asyncio.Semaph
 
 
 async def fetch_all(targets: List[Tuple[str, str]],
-                    months: List[Tuple[int, int, str]]) -> List[VolumeResult]:
+                    months: List[Tuple[int, int, str]],
+                    deadline: Optional[float] = None) -> List[VolumeResult]:
     if not targets:
         return []
     budgets = {connector: _ConnectorBudget(connector) for connector, _ in targets}
@@ -717,11 +772,30 @@ async def fetch_all(targets: List[Tuple[str, str]],
             next_report = done + max(1, total // 10)
         return results
 
+    tasks: List[asyncio.Task] = []
     token = _IN_MONTHLY_VOLUME_RUN.set(True)
     try:
-        nested = await asyncio.gather(*(_tracked(connector, pair) for connector, pair in targets))
+        tasks = [asyncio.ensure_future(_tracked(connector, pair)) for connector, pair in targets]
+        timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        if pending:
+            logger.warning(f"Monthly volume: run time limit reached with {len(pending)}/{total} pairs unfinished; "
+                           f"returning partial results")
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        raise
     finally:
         _IN_MONTHLY_VOLUME_RUN.reset(token)
+
+    nested = [
+        _error_results(connector, pair, months, "not fetched: the run reached its time limit")
+        if task.cancelled() else task.result()
+        for (connector, pair), task in zip(targets, tasks)
+    ]
 
     for budget in budgets.values():
         if budget.rate_limited_responses:
@@ -757,20 +831,27 @@ def _write_csv(all_results: List[VolumeResult], directory: str) -> str:
     tmp_path = path + ".tmp"
     ordered = sorted((r for r in all_results if r.ok), key=_sort_key, reverse=True) + \
         sorted((r for r in all_results if not r.ok), key=lambda r: (r.connector, r.trading_pair, r.month or ""))
-    with open(tmp_path, "w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(CSV_COLUMNS)
-        for r in ordered:
-            writer.writerow([
-                r.connector, r.trading_pair, r.quote_asset, r.month or "",
-                "" if r.base_volume is None else r.base_volume,
-                "" if r.quote_volume is None else r.quote_volume,
-                "" if r.days_with_data is None else r.days_with_data,
-                "" if r.days_in_month is None else r.days_in_month,
-                "ok" if r.ok else "failed",
-                r.error or "",
-            ])
-    os.replace(tmp_path, path)
+    try:
+        with open(tmp_path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(CSV_COLUMNS)
+            for r in ordered:
+                writer.writerow([
+                    r.connector, r.trading_pair, r.quote_asset, r.month or "",
+                    "" if r.base_volume is None else r.base_volume,
+                    "" if r.quote_volume is None else r.quote_volume,
+                    "" if r.days_with_data is None else r.days_with_data,
+                    "" if r.days_in_month is None else r.days_in_month,
+                    "ok" if r.ok else "failed",
+                    r.error or "",
+                ])
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
     _prune_old_csvs(directory)
     return path
 
@@ -983,7 +1064,8 @@ class MonthlyVolume:
                 f"Fetching {len(months)} month(s) of volume for {len(targets)} connector/pair combination(s) "
                 f"(rate limit share {', '.join(f'{c} {_rate_limit_share_pct(c):g}%' for c in self.connectors)}; {PER_CONNECTOR_CONCURRENCY} parallel per exchange)..."
             )
-            all_results = await fetch_all(targets, months)
+            all_results = await fetch_all(targets, months,
+                                          deadline=started + RUN_TIMEOUT_SECONDS - RUN_DEADLINE_MARGIN_SECONDS)
 
             csv_path: Optional[str] = None
             if self.wants_output_files():

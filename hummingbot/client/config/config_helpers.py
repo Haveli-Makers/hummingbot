@@ -36,6 +36,7 @@ from hummingbot.client.settings import (
     TEMPLATE_PATH,
     TRADE_FEES_CONFIG_PATH,
     AllConnectorSettings,
+    connector_account_key,
     split_connector_account_name,
 )
 
@@ -594,7 +595,12 @@ def connector_name_from_file(file_path: Path) -> str:
 
 
 def connector_config_key_from_file(file_path: Path) -> str:
-    return file_path.stem
+    """
+    Given a connector config file path, return the connector config key in the format of `{connector}__{account}`.
+    """
+    stem = file_path.stem
+    connector, separator, account = stem.partition("__")
+    return connector_account_key(connector, account) if separator and connector and account else stem
 
 
 def validate_strategy_file(file_path: Path) -> Optional[str]:

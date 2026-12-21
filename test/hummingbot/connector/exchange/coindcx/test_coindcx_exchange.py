@@ -2,11 +2,14 @@
 import json
 import re
 from decimal import Decimal
+from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from aioresponses import aioresponses
 from aioresponses.core import RequestCall
+from bidict import bidict
 
 from hummingbot.connector.exchange.coindcx import coindcx_constants as CONSTANTS, coindcx_web_utils as web_utils
 from hummingbot.connector.exchange.coindcx.coindcx_exchange import CoindcxExchange
@@ -25,7 +28,8 @@ class CoindcxExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests
 
     @property
     def latest_prices_url(self):
-        url = web_utils.public_rest_url(path_url=CONSTANTS.MARKETS_DETAILS_PATH_URL, domain=self.exchange._domain)
+        # Last prices come from the ticker: the markets list has none.
+        url = web_utils.public_rest_url(path_url=CONSTANTS.TICKER_PATH_URL, domain=self.exchange._domain)
         return url
 
     @property
@@ -85,15 +89,20 @@ class CoindcxExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests
 
     @property
     def latest_prices_request_mock_response(self):
+        # GET /exchange/ticker, with the fields CoinDCX's docs list.
         return [
             {
-                "coindcx_name": self.exchange_symbol_for_tokens(self.base_asset, self.quote_asset),
-                "symbol": self.exchange_symbol_for_tokens(self.base_asset, self.quote_asset),
-                "last_price": 10000.0,
-                "bid": 9999.0,
-                "ask": 10001.0,
-                "volume": 1000.0
-            }
+                "market": self.exchange_symbol_for_tokens(self.base_asset, self.quote_asset),
+                "change_24_hour": "1.2",
+                "high": "10100.0",
+                "low": "9900.0",
+                "volume": "1000.0",
+                "last_price": "10000.0",
+                "bid": "9999.0",
+                "ask": "10001.0",
+                "timestamp": 1640000000000,
+            },
+            {"market": "OTHERINR", "last_price": "5.0"},
         ]
 
     @property
@@ -574,16 +583,23 @@ class CoindcxExchangeTests(AbstractExchangeConnectorTests.ExchangeConnectorTests
         return url
 
     def trade_event_for_full_fill_websocket_update(self, order: InFlightOrder):
+        # As CoinDCX sends it (docs: Spot Sockets, Get Trade Update): short keys, and "data" is a JSON list as text.
+        exchange_order_id = str(order.exchange_order_id)
         return {
             "event": "trade-update",
-            "data": {
-                "order_id": order.exchange_order_id,
-                "client_order_id": order.client_order_id,
-                "price": float(order.price),
-                "quantity": float(order.amount),
-                "fee_amount": 0.1,
-                "timestamp": 1640000000000
-            }
+            "data": json.dumps([{
+                "o": int(exchange_order_id) if exchange_order_id.isdigit() else exchange_order_id,  # "now numeric"
+                "c": order.client_order_id,
+                "t": self.expected_fill_trade_id,
+                "s": self.exchange_symbol_for_tokens(self.base_asset, self.quote_asset),
+                "p": str(order.price),
+                "q": str(order.amount),
+                "T": 1640000000000.25,
+                "m": True,
+                "f": "0.1",
+                "e": "I",
+                "x": "filled",
+            }]),
         }
 
     def _configure_erroneous_response(self, url: str, regex: str, response: Any, **kwargs):
@@ -665,3 +681,62 @@ async def test_place_order_and_cancel_are_called(monkeypatch):
 def test_order_type_mappings():
     assert CoindcxExchange.coindcx_order_type(OrderType.MARKET) != ""
     assert CoindcxExchange.to_hb_order_type("market_order") == OrderType.MARKET or True
+
+
+class CoindcxBulkFillPollerReviewFixTests(IsolatedAsyncioWrapperTestCase):
+    """
+    Regression cover for PR #34 finding 3: the bulk fill poller kept ONE trade per
+    order (last-write-wins). With the page now sorted descending, that last write
+    is the order's OLDEST trade, so a multi-fill order permanently under-reported
+    its filled amount through this backup path.
+    """
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.trading_pair = "COINALPHA-HBOT"
+        self.exchange = CoindcxExchange(
+            coindcx_api_key="k", coindcx_api_secret="s",
+            trading_pairs=[self.trading_pair], trading_required=False,
+        )
+        self.exchange._set_trading_pair_symbol_map(
+            bidict({"COINALPHAHBOT": self.trading_pair}))
+        self.order = InFlightOrder(
+            client_order_id="x-DCX-1", exchange_order_id="ord-1",
+            trading_pair=self.trading_pair, order_type=OrderType.LIMIT,
+            trade_type=TradeType.BUY, price=Decimal("100"),
+            amount=Decimal("3.0"), creation_timestamp=1_700_000_000.0,
+        )
+        self.exchange._order_tracker.start_tracking_order(self.order)
+
+    @staticmethod
+    def _trade(trade_id, qty, ts):
+        return {"id": trade_id, "order_id": "ord-1", "quantity": qty,
+                "price": "100", "fee_amount": "0.1", "timestamp": ts}
+
+    async def test_every_trade_for_an_order_is_emitted(self):
+        # Page arrives NEWEST-first (sort=desc), exactly as the API now returns it.
+        trades = [self._trade("t3", "1.0", 3_000), self._trade("t2", "1.0", 2_000),
+                  self._trade("t1", "1.0", 1_000)]
+        self.exchange._last_poll_timestamp = 0
+        self.exchange._set_current_timestamp(1_700_000_100)
+
+        with patch.object(self.exchange, "_api_post", new=AsyncMock(return_value=trades)):
+            await self.exchange._update_order_fills_from_trades()
+
+        # All three fills applied — not just the oldest one the dict used to keep.
+        self.assertEqual(Decimal("3.0"), self.order.executed_amount_base)
+        self.assertEqual({"t1", "t2", "t3"}, set(self.order.order_fills.keys()))
+
+    async def test_repeated_polls_do_not_double_count(self):
+        # Per-fill dedup is by trade_id, so re-emitting the same page is a no-op.
+        trades = [self._trade("t2", "1.0", 2_000), self._trade("t1", "1.0", 1_000)]
+        self.exchange._last_poll_timestamp = 0
+        self.exchange._set_current_timestamp(1_700_000_100)
+
+        with patch.object(self.exchange, "_api_post", new=AsyncMock(return_value=trades)):
+            await self.exchange._update_order_fills_from_trades()
+            self.exchange._last_poll_timestamp = 0
+            self.exchange._set_current_timestamp(1_700_000_200)
+            await self.exchange._update_order_fills_from_trades()
+
+        self.assertEqual(Decimal("2.0"), self.order.executed_amount_base)

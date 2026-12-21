@@ -8,7 +8,12 @@ from aioresponses import aioresponses
 
 from hummingbot.connector.exchange.csx import csx_constants as CONSTANTS, csx_web_utils as web_utils
 from hummingbot.connector.exchange.csx.csx_exchange import CsxExchange
-from hummingbot.connector.wallet_transfer.wallet_transfer_data_types import TransferState, TransferType, WalletTransfer
+from hummingbot.connector.wallet_transfer.wallet_transfer_data_types import (
+    TransferOutcomeUnknownError,
+    TransferState,
+    TransferType,
+    WalletTransfer,
+)
 from hummingbot.core.event.event_logger import EventLogger
 from hummingbot.core.event.events import MarketEvent
 
@@ -152,23 +157,49 @@ class CsxWalletTransferTest(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(1, len(self.completed_logger.event_log))
         self.assertEqual("master-explicit", self.exchange.get_transfer("t-explicit").destination)
 
-    @aioresponses()
-    async def test_transfer_rejected_message(self, mock_api):
-        mock_api.get(self._profile_url(), body=json.dumps({"data": {"brokerID": "master-123"}}))
-        mock_api.post(self._transfer_url(), body=json.dumps({"message": "Insufficient balance"}))
+    async def test_transfer_answered_200_without_the_success_message_is_unknown(self):
+        # Refusals come as non-2xx. A 200 with any other message can't be read either way, so it must
+        # never be COMPLETED (funds may not have moved) nor FAILED (they may have).
+        messages = ["Insufficient balance", "Transfer unsuccessful", "Funds could not be transferred",
+                    "Not transferred funds successfully"]
+        unknown_logger = EventLogger()
+        self.exchange.add_listener(MarketEvent.WalletTransferUnknown, unknown_logger)
+        for i, message in enumerate(messages):
+            with self.subTest(message=message), aioresponses() as mock_api:
+                mock_api.post(self._transfer_url(), body=json.dumps({"message": message}))
+                transfer = WalletTransfer(
+                    client_transfer_id=f"t3-{i}", transfer_type=TransferType.SUB_TO_MASTER, asset="INR",
+                    amount=Decimal("20"), creation_timestamp=1700000000.0, source="sub-456", destination="master-123",
+                )
+                await self.exchange._create_transfer(transfer)
+                tracked = self.exchange.get_transfer(f"t3-{i}")
+                self.assertEqual(TransferState.UNKNOWN, tracked.state)
+                self.assertIn(message, tracked.error_message)
+        self.assertEqual(len(messages), len(unknown_logger.event_log))
+        self.assertEqual(0, len(self.completed_logger.event_log))
+        self.assertEqual(0, len(self.failed_logger.event_log))
 
+    @aioresponses()
+    async def test_transfer_success_message_with_more_text_completes(self, mock_api):
+        mock_api.post(self._transfer_url(), body=json.dumps(
+            {"message": "Transferred funds successfully from master-123 to sub-456"}))
         transfer = WalletTransfer(
-            client_transfer_id="t3",
-            transfer_type=TransferType.SUB_TO_MASTER,
-            asset="INR",
-            amount=Decimal("20"),
-            creation_timestamp=1700000000.0,
-            source="sub-456",
+            client_transfer_id="t-more", transfer_type=TransferType.MASTER_TO_SUB, asset="INR",
+            amount=Decimal("20"), creation_timestamp=1700000000.0, source="master-123", destination="sub-456",
         )
         await self.exchange._create_transfer(transfer)
+        self.assertEqual(TransferState.COMPLETED, self.exchange.get_transfer("t-more").state)
 
+    @aioresponses()
+    async def test_transfer_refused_with_an_error_status_is_failed(self, mock_api):
+        mock_api.post(self._transfer_url(), status=400, body=json.dumps({"message": "Insufficient balance"}))
+        transfer = WalletTransfer(
+            client_transfer_id="t-400", transfer_type=TransferType.MASTER_TO_SUB, asset="INR",
+            amount=Decimal("20"), creation_timestamp=1700000000.0, source="master-123", destination="sub-456",
+        )
+        await self.exchange._create_transfer(transfer)
+        self.assertEqual(TransferState.FAILED, self.exchange.get_transfer("t-400").state)
         self.assertEqual(1, len(self.failed_logger.event_log))
-        self.assertEqual(TransferState.FAILED, self.exchange.get_transfer("t3").state)
 
     @aioresponses()
     async def test_get_profile(self, mock_api):
@@ -247,8 +278,46 @@ class CsxWalletTransferTest(IsolatedAsyncioWrapperTestCase):
             client_transfer_id="wd2", transfer_type=TransferType.WITHDRAWAL, asset="USDT",
             amount=Decimal("5"), creation_timestamp=1700000000.0, address="0xabc", network="eth",
         )
-        with self.assertRaises(IOError):
+        with self.assertRaises(TransferOutcomeUnknownError):
             await self.exchange._place_withdrawal(transfer)
+
+    @aioresponses()
+    async def test_withdrawal_could_not_be_processed_is_unknown_not_completed(self, mock_api):
+        # Contains "processed" but is not the success message.
+        mock_api.post(self._withdraw_url(), body=json.dumps({"message": "Withdrawal could not be processed"}))
+        transfer = WalletTransfer(
+            client_transfer_id="wd-np", transfer_type=TransferType.WITHDRAWAL, asset="USDT",
+            amount=Decimal("5"), creation_timestamp=1700000000.0, address="0xabc", network="eth",
+        )
+        await self.exchange._create_transfer(transfer)
+        self.assertEqual(TransferState.UNKNOWN, self.exchange.get_transfer("wd-np").state)
+        self.assertEqual(0, len(self.completed_logger.event_log))
+
+    # ── INR bank payout ────────────────────────────────────────────────────────
+
+    def _inr_withdraw_url(self):
+        return web_utils.private_rest_url(CONSTANTS.INR_WITHDRAWAL_PATH_URL)
+
+    async def test_inr_withdrawal_refuses_bad_amounts_before_sending(self):
+        with aioresponses() as mock_api:
+            for amount in (Decimal("0"), Decimal("-5"), Decimal("NaN"), Decimal("Infinity"), "abc", None):
+                with self.subTest(amount=amount), self.assertRaises(ValueError):
+                    await self.exchange.withdraw_inr_to_bank(amount=amount, account_number="1234567890")
+            with self.assertRaises(ValueError):
+                await self.exchange.withdraw_inr_to_bank(amount=Decimal("100"), account_number="  ")
+            self.assertEqual({}, mock_api.requests)  # nothing reached CSX
+
+    @aioresponses()
+    async def test_inr_withdrawal_sends_a_plain_decimal_amount(self, mock_api):
+        mock_api.post(self._inr_withdraw_url(), body=json.dumps({"data": {"requestId": "r-1"}}))
+
+        result = await self.exchange.withdraw_inr_to_bank(amount=Decimal("1E+3"), account_number=" 1234567890 ")
+
+        self.assertEqual("r-1", result["data"]["requestId"])
+        (_, calls), = mock_api.requests.items()
+        sent = calls[0].kwargs["data"]
+        sent = json.loads(sent) if isinstance(sent, str) else sent
+        self.assertEqual({"amount": "1000", "accountNumber": "1234567890"}, sent)
 
     @aioresponses()
     async def test_parentless_account_self_transfer_is_refused_before_sending(self, mock_api):

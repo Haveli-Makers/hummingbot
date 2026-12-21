@@ -18,7 +18,6 @@ from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.connector.wallet_transfer.wallet_transfer_data_types import (
     TransferOutcomeUnknownError,
-    TransferRejectedError,
     TransferState,
     TransferType,
     TransferUpdate,
@@ -34,6 +33,11 @@ from hummingbot.core.web_assistant.connections.data_types import RESTMethod
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 
 _logger = logging.getLogger(__name__)
+
+# CSX's success messages, anchored at the start so "Transfer unsuccessful" or "Withdrawal could not
+# be processed" never read as success. Both answer with HTTP 200 and only a message.
+_TRANSFER_SUCCESS_PATTERN = re.compile(r"\s*transferred funds successfully\b", re.IGNORECASE)
+_WITHDRAWAL_SUCCESS_PATTERN = re.compile(r"\s*withdrawal request processed successfully\b", re.IGNORECASE)
 
 
 def _resolve_proxy_url(explicit: str = "") -> str:
@@ -643,15 +647,7 @@ class CsxExchange(WalletTransferExecutorMixin, ExchangePyBase):
         }
         transfer.request_sent = True
         resp = await self._master_request(RESTMethod.POST, CONSTANTS.MASTER_TRANSFER_FUNDS_PATH_URL, data=data)
-
-        # CSX returns HTTP 200 with {"message": "Transferred funds successfully ..."} and no status
-        # field (a non-2xx would already have raised). Any other message is a refusal; no message at
-        # all cannot be read either way.
-        message = str(resp.get("message", "") or "") if isinstance(resp, dict) else ""
-        if "success" not in message.lower() and "transferred" not in message.lower():
-            if message.strip():
-                raise TransferRejectedError(f"CSX rejected the transfer: {resp}")
-            raise TransferOutcomeUnknownError(f"CSX transfer response has no message: {resp}")
+        self._require_success_message(resp, _TRANSFER_SUCCESS_PATTERN, "transfer")
 
         return TransferUpdate(
             client_transfer_id=transfer.client_transfer_id,
@@ -664,6 +660,21 @@ class CsxExchange(WalletTransferExecutorMixin, ExchangePyBase):
     # Signed with the account's OWN (primary) creds via _api_post, so they route through the same
     # proxy as every other CSX call. CSX takes a RAW address (no whitelist) and has no
     # withdrawal-status endpoint, so an accepted request is treated as the terminal state.
+
+    @staticmethod
+    def _require_success_message(resp: Any, success_pattern: re.Pattern, action: str) -> str:
+        """
+        Returns CSX's message when it opens with the known success wording. CSX answers with HTTP 200
+        and only a message (refusals come as non-2xx and have already raised), so a 200 with any
+        other message, such as "Transfer unsuccessful", cannot be read either way: it is UNKNOWN.
+        """
+        message = str(resp.get("message", "") or "") if isinstance(resp, dict) else ""
+        if not success_pattern.match(message):
+            raise TransferOutcomeUnknownError(
+                f"CSX answered the {action} without its success message, so it may or may not have gone "
+                f"through: {resp}"
+            )
+        return message
 
     @staticmethod
     def _extract_request_id(message: str) -> Optional[str]:
@@ -700,12 +711,7 @@ class CsxExchange(WalletTransferExecutorMixin, ExchangePyBase):
         resp = await self._api_post(
             path_url=CONSTANTS.WITHDRAWAL_PATH_URL, data=payload, is_auth_required=True,
         )
-
-        message = str(resp.get("message", "") or "") if isinstance(resp, dict) else ""
-        if "success" not in message.lower() and "processed" not in message.lower():
-            if message.strip():
-                raise TransferRejectedError(f"CSX rejected the withdrawal: {resp}")
-            raise TransferOutcomeUnknownError(f"CSX withdrawal response has no message: {resp}")
+        message = self._require_success_message(resp, _WITHDRAWAL_SUCCESS_PATTERN, "withdrawal")
 
         request_id = self._extract_request_id(message)
         if request_id is None and isinstance(resp, dict):
@@ -772,7 +778,10 @@ class CsxExchange(WalletTransferExecutorMixin, ExchangePyBase):
         This is a FIAT/bank payout (no address/chain), so it does NOT go through the crypto
         wallet-transfer tracker; it returns the raw CSX response ({"data": {"requestId": ...}}).
         """
-        payload = {"amount": str(amount), "accountNumber": str(account_number)}
+        amount = self._validated_transfer_amount(amount)
+        if not str(account_number or "").strip():
+            raise ValueError("A bank account number is required for a CSX INR withdrawal.")
+        payload = {"amount": f"{amount:f}", "accountNumber": str(account_number).strip()}
         return await self._api_post(
             path_url=CONSTANTS.INR_WITHDRAWAL_PATH_URL, data=payload, is_auth_required=True,
         )

@@ -4,6 +4,9 @@ from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from unittest.mock import MagicMock
 
+import aiohttp
+import aiohttp_socks
+
 from hummingbot.connector.wallet_transfer.wallet_transfer_data_types import (
     TransferOutcomeUnknownError,
     TransferRejectedError,
@@ -178,6 +181,57 @@ class WalletTransferExecutorTest(IsolatedAsyncioWrapperTestCase):
         self.connector.place = _sent_then(asyncio.CancelledError())
         with self.assertRaises(asyncio.CancelledError):
             await self.connector._create_transfer(self._transfer())
+        self.assertEqual(TransferState.UNKNOWN, self.connector.get_transfer("t1").state)
+
+    async def test_cancelled_before_sending_is_closed_out_as_failed(self):
+        # e.g. the strategy stops while the connector is still looking up an account.
+        looking_up = asyncio.Event()
+
+        async def slow_lookup(transfer):
+            looking_up.set()
+            await asyncio.Event().wait()  # never finishes on its own
+
+        self.connector.place = slow_lookup
+        task = asyncio.ensure_future(self.connector._create_transfer(self._transfer()))
+        await looking_up.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        transfer = self.connector.get_transfer("t1")
+        self.assertEqual(TransferState.FAILED, transfer.state)
+        self.assertEqual("CancelledError", transfer.error_type)
+        self.assertNotIn("t1", self.connector.wallet_transfer_tracker.active_transfers)
+        self.assertEqual([MarketEvent.WalletTransferFailed], self._tags())
+
+    async def test_connection_never_opened_is_failed_even_after_marking_sent(self):
+        # These are all raised while opening the connection, before any request bytes go out.
+        never_opened = [
+            aiohttp.ClientConnectorError(MagicMock(), OSError(111, "Connection refused")),
+            aiohttp.ClientConnectorDNSError(MagicMock(), OSError(-2, "Name or service not known")),
+            aiohttp.ClientProxyConnectionError(MagicMock(), OSError(111, "Connection refused")),
+            aiohttp.ClientHttpProxyError(MagicMock(), (), status=407, message="Proxy Authentication Required"),
+            aiohttp.ConnectionTimeoutError("Connection timeout to host"),
+            aiohttp_socks.ProxyConnectionError("Could not connect to proxy"),
+            aiohttp_socks.ProxyError("General SOCKS server failure"),
+            aiohttp_socks.ProxyTimeoutError("Proxy connection timed out"),
+        ]
+        for i, exception in enumerate(never_opened):
+            with self.subTest(exception=type(exception).__name__):
+                self.connector.place = _sent_then(exception)
+                await self.connector._create_transfer(self._transfer(transfer_id=f"t{i}"))
+                self.assertEqual(TransferState.FAILED, self.connector.get_transfer(f"t{i}").state)
+
+    async def test_connection_lost_after_sending_is_unknown(self):
+        self.connector.place = _sent_then(aiohttp.ServerDisconnectedError())
+        await self.connector._create_transfer(self._transfer())
+        self.assertEqual(TransferState.UNKNOWN, self.connector.get_transfer("t1").state)
+
+    async def test_http_408_after_sending_is_unknown(self):
+        # The server gave up waiting on the request, so it may still have acted on it.
+        self.connector.place = _sent_then(IOError(
+            "Error executing request POST https://x/transfer. HTTP status is 408. Error: Request Timeout"))
+        await self.connector._create_transfer(self._transfer())
         self.assertEqual(TransferState.UNKNOWN, self.connector.get_transfer("t1").state)
 
     # ── account resolution ─────────────────────────────────────────────────────

@@ -137,11 +137,13 @@ class WazirxConfigMap(BaseConnectorConfigMap):
             "prompt_on_new": True,
         }
     )
+    # Secure like every other SecretStr: the config saves every SecretStr encrypted, and only
+    # decrypts secure fields on load.
     wazirx_master_email: Optional[SecretStr] = Field(
         default=None,
         json_schema_extra={
             "prompt": lambda cm: "Enter your WazirX MASTER account email (optional, leave blank if unused)",
-            "is_secure": False,
+            "is_secure": True,
             "is_connect_key": True,
             "prompt_on_new": True,
         }

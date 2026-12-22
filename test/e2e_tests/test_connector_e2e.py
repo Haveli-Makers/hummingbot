@@ -6,15 +6,18 @@ api-server or any other intermediary is involved.  Each connector is
 instantiated, started (start_network), exercised, and stopped inside the
 module-scoped pytest fixture.
 
-Tests covered:
-  1. Order book        — structure, sort order, no-crossed-book, snapshot consistency
-  2. Create order      — limit buy appears in in_flight_orders, exchange-acknowledged
-  3. Active orders     — order listed among open in_flight_orders
-  4. Cancel order      — order leaves in_flight_orders / reaches terminal state
-  5. Cancel all        — 3 orders placed; cancel_all() removes every one
-  6. Edit order        — cancel + re-create at a new price; verify price and new id
-  7. Balance + sell    — available balance decreases after sell, recovers on cancel
-  8. Trade fills       — OrderFilledEvent structure and field validation
+Tests covered (FREE = its orders never fill, costs nothing; PAID = buys and
+sells at the market, costs real money):
+   1. Order book        FREE  structure, sort order, no-crossed-book, snapshot consistency
+   2. Create order      FREE  limit buy appears in in_flight_orders, exchange-acknowledged
+   3. Active orders     FREE  order listed among open in_flight_orders
+   4. Cancel order      FREE  order leaves in_flight_orders / reaches terminal state
+   5. Cancel all        FREE  3 orders placed; cancel_all() removes every one
+   6. Edit order        FREE  cancel + re-create at a new price; verify price and new id
+   7. Balance + sell    PAID  available balance decreases after sell, recovers on cancel
+   8. Trade fills       PAID  OrderFilledEvent structure (checks the fills test 7 makes)
+   9. Last trade price  FREE  cached last-trade price vs REST
+  10. Balance stream    PAID  a filled order moves the balance through the user stream
 
 Configuration
 ─────────────
@@ -27,14 +30,21 @@ Order sizes:         leave {NAME}_LIMIT_BUY_AMOUNT / _LIMIT_SELL_AMOUNT empty an
 Cheapest pair:       {NAME}_PAIR_CANDIDATES=BTC-INR,ETH-INR,USDT-INR picks the one
                      whose fill round trip costs the least.
 
-Run all enabled exchanges:
+Free tests, all enabled exchanges (paid tests show as skipped):
     pytest test/e2e_tests/ -v
+
+Paid tests only; each exchange's estimated cost is printed before its first order:
+    pytest test/e2e_tests/ -v --paid
 
 Filter to one exchange:
     pytest test/e2e_tests/ -v -k binance
+
+Every test is marked @pytest.mark.free or @pytest.mark.paid (conftest.py); a
+test with neither stops the run.
 """
 
 import asyncio
+import contextlib
 import logging
 import math
 import time
@@ -144,6 +154,12 @@ class ExchangeConfig:
     min_order_value: Optional[Decimal] = None
     # True when the fixture sized at least one amount from the exchange's rules.
     auto_sized: bool = False
+    # True skips the paid tests (07, 08, 10) on this exchange even with --paid
+    # (ZebPay: no order there may fill).
+    no_paid_tests: bool = False
+    # Estimated cost of one buy-and-sell of limit_sell_amount (quote currency);
+    # set by the fixture, None when it can't be priced.
+    fill_round_trip_cost: Optional[Decimal] = None
 
 
 def _env_decimal(name: str) -> Optional[Decimal]:
@@ -190,6 +206,7 @@ def _get_configured_exchanges() -> List[ExchangeConfig]:
             ready_timeout=int(_env.get(f"{pfx}READY_TIMEOUT") or str(_DEFAULT_READY_WAIT)),
             no_rest_trade_history=(
                 (_env.get(f"{pfx}NO_REST_TRADE_HISTORY") or "").strip().lower() == "true"),
+            no_paid_tests=(_env.get(f"{pfx}NO_PAID_TESTS") or "").strip().lower() == "true",
         ))
     return sorted(configs, key=lambda c: c.key)
 
@@ -627,11 +644,14 @@ async def _poll_balance_decrease(
     cx: ConnectorWrapper,
     token: str,
     baseline: Decimal,
-    threshold_fraction: Decimal = Decimal("0.1"),
+    sold_amount: Decimal,
     timeout: int = 30,
 ) -> bool:
-    """Poll until get_available_balance(token) drops below baseline * threshold_fraction.
-    Returns True when balance has fallen far enough. Refreshes cache via REST every 5 s."""
+    """Poll until get_available_balance(token) is down by at least 90% of sold_amount
+    from baseline (the 10% slack covers rounding). Measuring the drop, not how close
+    the balance gets to zero, keeps coins the account already held from making a
+    filled sell look unfilled. Returns True once it is. Refreshes cache via REST every 5 s."""
+    target = baseline - sold_amount * Decimal("0.9")
     update_fn = getattr(cx.connector, "_update_balances", None)
     deadline = time.monotonic() + timeout
     next_refresh = time.monotonic()
@@ -644,7 +664,7 @@ async def _poll_balance_decrease(
                 pass
             next_refresh = time.monotonic() + 5
         avail = cx.connector.get_available_balance(token)
-        if avail < baseline * threshold_fraction:
+        if avail <= target:
             return True
     return False
 
@@ -1047,10 +1067,11 @@ def _passed_over_reason(estimate: sizing.PairEstimate) -> str:
     return "; ".join(reasons)
 
 
-def _auto_configure(connector, cfg: ExchangeConfig) -> None:
+def _auto_configure(connector, cfg: ExchangeConfig, paid_run: bool = False) -> None:
     """
-    Pick the trading pair (when there are candidates) and size every order amount
-    .env leaves empty. Raises ValueError when that can't be done.
+    Pick the trading pair (when there are candidates), size every order amount
+    .env leaves empty and estimate what one buy-and-sell costs. Raises
+    ValueError when that can't be done.
     """
     name = cfg.connector_name
     pairs = cfg.pair_candidates or [cfg.trading_pair]
@@ -1104,10 +1125,53 @@ def _auto_configure(connector, cfg: ExchangeConfig) -> None:
               f"bought and sold back by tests 07 and 10)")
     _log.info(f"[{name}]   offsets: buy {cfg.buy_price_offset}  sell {cfg.sell_price_offset}  "
               f"edit {cfg.edit_price_multiplier}")
+    cfg.fill_round_trip_cost = chosen.round_trip_cost
     if chosen.round_trip_cost is not None:
         _log.info(f"[{name}]   estimated cost: ≈ {chosen.round_trip_cost:.4f} {quote} per fill round trip, "
                   f"≈ {2 * chosen.round_trip_cost:.4f} {quote} for tests 07 + 10 "
-                  f"(test 07 buys only when the account holds less than LIMIT_SELL_AMOUNT {base})")
+                  + (f"(test 07 buys only when the account holds less than LIMIT_SELL_AMOUNT {base})"
+                     if paid_run else "— not spent: this is a free run (tests 07 and 10 run only with --paid)"))
+
+
+def _paid_round_trips(session, cfg: ExchangeConfig) -> List[str]:
+    """Numbers of the tests in this run that buy and sell on this exchange, once per buy-and-sell."""
+    numbers: List[str] = []
+    for item in session.items:
+        marker = item.get_closest_marker("paid")
+        callspec = getattr(item, "callspec", None)
+        if marker is None or callspec is None or callspec.params.get("cx") is not cfg:
+            continue
+        if item.get_closest_marker("skip") is not None:
+            continue
+        numbers += [item.originalname.split("_")[1]] * int(marker.kwargs.get("round_trips", 0))
+    return numbers
+
+
+def _paid_cost_message(cfg: ExchangeConfig, tests: List[str]) -> str:
+    """The line shown on the terminal before an exchange's first paid order."""
+    head = f"PAID [{cfg.connector_name}] {cfg.trading_pair}:"
+    if not tests:
+        return f"{head} no test in this run buys or sells, so nothing is spent."
+    base, quote = cfg.trading_pair.split("-")
+    trades = (f"{len(tests)} buy-and-sell{'s' if len(tests) > 1 else ''} of {cfg.limit_sell_amount} {base} "
+              f"at the market (test{'s' if len(tests) > 1 else ''} {', '.join(tests)})")
+    if cfg.fill_round_trip_cost is None:
+        return f"{head} {trades}; the cost can't be estimated (no order book or trading rule to price it)."
+    tax = " + 1% TDS on the sell" if sizing.SELL_TAX_BY_QUOTE.get(quote) else ""
+    each = f"≈ {cfg.fill_round_trip_cost:.2f} each: " if len(tests) > 1 else ""
+    return (f"{head} {trades}. Estimated cost ≈ {len(tests) * cfg.fill_round_trip_cost:.2f} {quote} "
+            f"({each}spread + fees{tax}).")
+
+
+def _show_on_terminal(config, text: str) -> None:
+    """Print a line on the terminal straight away, even while pytest captures output (no -s needed)."""
+    reporter = config.pluginmanager.getplugin("terminalreporter")
+    if reporter is None:
+        return
+    capture = config.pluginmanager.getplugin("capturemanager")
+    with capture.global_and_fixture_disabled() if capture is not None else contextlib.nullcontext():
+        reporter.ensure_newline()
+        reporter.write_line(text, yellow=True, bold=True)
 
 
 # ─── Fixtures ─────────────────────────────────────────────────────────────────
@@ -1334,12 +1398,19 @@ async def cx(request) -> ConnectorWrapper:
             f"  3. If the account genuinely has zero assets, fund it before testing."
         )
 
+    paid_run = request.config.getoption("--paid")
     try:
-        _auto_configure(connector, cfg)
+        _auto_configure(connector, cfg, paid_run)
     except ValueError as exc:
         _log.error(f"[{cfg.connector_name}] AUTO SIZING FAILED: {exc}")
         await connector.stop_network()
         pytest.skip(f"[{cfg.connector_name}] Auto sizing failed: {exc}")
+
+    # Before any order that costs money, say on the terminal what it will cost.
+    if paid_run:
+        message = _paid_cost_message(cfg, _paid_round_trips(request.session, cfg))
+        _log.info(f"[{cfg.connector_name}] {message}")
+        _show_on_terminal(request.config, message)
 
     wrapper = ConnectorWrapper(connector, cfg)
     _log.info(f"[{cfg.connector_name}] Fixture ready — yielding to tests\n")
@@ -1372,6 +1443,7 @@ class TestConnectorE2E:
 
     # ── 1. Order book ──────────────────────────────────────────────────────────
 
+    @pytest.mark.free
     async def test_01_orderbook_matches_in_memory(self, cx: ConnectorWrapper):
         cx.log_section("TEST_01: orderbook")
         cx.log_value("trading_pair", cx.cfg.trading_pair)
@@ -1440,6 +1512,7 @@ class TestConnectorE2E:
 
     # ── 2. Create order → fetch by id ─────────────────────────────────────────
 
+    @pytest.mark.free
     async def test_02_create_order_then_fetch_by_id(self, cx: ConnectorWrapper):
         cx.log_section("TEST_02: create_order")
 
@@ -1497,6 +1570,7 @@ class TestConnectorE2E:
 
     # ── 3. Active orders list contains the created order ──────────────────────
 
+    @pytest.mark.free
     async def test_03_active_orders_contain_created_order(self, cx: ConnectorWrapper):
         cx.log_section("TEST_03: active_orders")
 
@@ -1541,6 +1615,7 @@ class TestConnectorE2E:
 
     # ── 4. Cancel order → verify cancelled ────────────────────────────────────
 
+    @pytest.mark.free
     async def test_04_cancel_order_verify_cancelled(self, cx: ConnectorWrapper):
         cx.log_section("TEST_04: cancel_order")
 
@@ -1580,6 +1655,7 @@ class TestConnectorE2E:
 
     # ── 5. Cancel all orders ───────────────────────────────────────────────────
 
+    @pytest.mark.free
     async def test_05_cancel_all_orders(self, cx: ConnectorWrapper):
         cx.log_section("TEST_05: cancel_all")
 
@@ -1641,6 +1717,7 @@ class TestConnectorE2E:
 
     # ── 6. Edit order (cancel + re-create at different price) ─────────────────
 
+    @pytest.mark.free
     async def test_06_edit_order_price_changed(self, cx: ConnectorWrapper):
         cx.log_section("TEST_06: edit_order")
 
@@ -1719,6 +1796,7 @@ class TestConnectorE2E:
     # Phase 1: buy base token if needed. Phase 2: place/cancel sell, check balance.
     # Phase 3 (finally): sell back the base token to leave the account as found.
 
+    @pytest.mark.paid(round_trips=1)
     async def test_07_balance_then_limit_sell_check_balance(self, cx: ConnectorWrapper):
         cx.log_section("TEST_07: balance_sell")
 
@@ -1919,7 +1997,7 @@ class TestConnectorE2E:
                         )
                         cx.log_value("cleanup_sell_id", cleanup_sell_id)
                         sold = await _poll_balance_decrease(
-                            cx, base_token, avail_cleanup, timeout=30
+                            cx, base_token, avail_cleanup, amount_to_sell, timeout=30
                         )
                         cx.log_check("cleanup_sell_filled", actual=sold, expected=True)
                         if sold:
@@ -1937,6 +2015,7 @@ class TestConnectorE2E:
 
     # ── 8. Trade fills — validate OrderFilledEvent structure ──────────────────
 
+    @pytest.mark.paid
     async def test_08_fetch_trades_match_in_memory(self, cx: ConnectorWrapper):
         cx.log_section("TEST_08: trade_fills")
 
@@ -2011,6 +2090,7 @@ class TestConnectorE2E:
 
     # ── 9. Last-trade-price cache — public trade stream not used elsewhere ────
 
+    @pytest.mark.free
     async def test_09_last_trade_price_cache_matches_rest(self, cx: ConnectorWrapper):
         cx.log_section("TEST_09: last_trade_cache")
 
@@ -2041,6 +2121,7 @@ class TestConnectorE2E:
     # The quote token is used because it is non-zero (newly-bought base tokens can
     # have unreliable WS updates on some venues).
 
+    @pytest.mark.paid(round_trips=1)
     async def test_10_websocket_balance_update_isolated(self, cx: ConnectorWrapper):
         cx.log_section("TEST_10: ws_balance")
         base, quote = cx.cfg.trading_pair.split("-")
@@ -2148,7 +2229,7 @@ class TestConnectorE2E:
                     back_id = cx.connector.sell(
                         cx.cfg.trading_pair, amount_back, OrderType.LIMIT, sell_price,
                     )
-                    sold = await _poll_balance_decrease(cx, base, avail_base, timeout=30)
+                    sold = await _poll_balance_decrease(cx, base, avail_base, amount_back, timeout=30)
                     if sold:
                         cx.log(f"WS-probe cleanup: {base} sold back to {quote}.")
                     else:

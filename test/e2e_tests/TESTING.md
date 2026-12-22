@@ -7,6 +7,12 @@ Each test instantiates a real connector, calls into it the same way a strategy
 would, and asserts on real exchange state (order book, in-flight orders, balances,
 trade history).
 
+> **Free and paid tests.** `pytest test/e2e_tests/ -v` runs only the **free** tests
+> (01–06, 09): their orders never fill, so nothing is spent. The **paid** tests (07, 08,
+> 10) buy and sell at the market and cost real money; they run only when you add
+> `--paid`, which prints each exchange's estimated cost before its first paid order.
+> See [Running the Tests](#running-the-tests).
+
 ---
 ## Table of Contents
 - [Prerequisites](#prerequisites)
@@ -103,7 +109,14 @@ BINANCE_CANCEL_PROPAGATION_WAIT=15     # seconds to wait for cancelled order to 
 
 # Venue capability flags
 COINSWITCH_NO_REST_TRADE_HISTORY=true  # see below — set ONLY when truly unsupported
+ZEBPAY_NO_PAID_TESTS=true              # see below — no paid tests here, even with --paid
 ```
+
+#### `{KEY}_NO_PAID_TESTS`
+
+Keeps the paid tests (07, 08, 10) off one exchange even in a `--paid` run: they show as
+skipped, and the suite doesn't even connect to that exchange for them. It is set for
+ZebPay, where no order may fill for now (team lead, 14 Dec). The free tests still run there.
 
 #### `{KEY}_NO_REST_TRADE_HISTORY`
 
@@ -124,7 +137,8 @@ behind the same warning that is legitimate for CoinSwitch and CSX.
 
 #### Automatic order sizing
 
-Only tests 07 and 10 cost money: each buys at the ask and sells the same amount back
+Only tests 07 and 10 cost money (they run only with `--paid`; see
+[Running the Tests](#running-the-tests)): each buys at the ask and sells the same amount back
 at the bid, paying roughly *order value × (spread + fees + 1% TDS on INR sells)*. So the
 suite makes those orders as small as the exchange allows. Once the connector is ready
 it reads, from the connector's own trading rules, order book and fee rates:
@@ -181,23 +195,43 @@ CONNECTOR_READY_TIMEOUT=60
 
 ## Running the Tests
 
-From the **repository root**, with the hummingbot conda env activated:
+From the **repository root**, with the hummingbot conda env activated. There are two
+kinds of test, and each has its own command:
+
+| Command | Runs | Cost |
+|---|---|---|
+| `pytest test/e2e_tests/ -v` | **Free tests**: 01–06 and 09. Their orders rest far from the market and never fill. The paid tests show as `SKIPPED (costs real money …)` | Nothing |
+| `pytest test/e2e_tests/ -v --paid` | **Paid tests only**: 07, 08 and 10. They buy and sell at the market | Real money: about 1–1.5 INR per buy-and-sell on the INR exchanges, two per exchange |
+
+The first line of every run says which kind it is (`FREE run` / `PAID run`). In a paid
+run, each exchange prints a line like this **before its first paid order**:
+
+```
+PAID [coindcx] ETH-INR: 2 buy-and-sells of 0.0008 ETH at the market (tests 07, 10). Estimated cost ≈ 3.06 INR (≈ 1.53 each: spread + fees + 1% TDS on the sell).
+```
+
+The estimate is worked out from the live order book and fee rates, for the tests that
+run (one buy-and-sell each for 07 and 10; 08 places no order: it checks the fills 07 makes).
 
 ```bash
-# Check the .env without placing any order: lists the tests of each enabled exchange
+# Check the .env without placing any order: lists the tests a command would run
 pytest test/e2e_tests/ --collect-only -q
+pytest test/e2e_tests/ --collect-only -q --paid
 
-# All enabled exchanges, all 10 tests
-pytest test/e2e_tests/ -v
-
-# One specific exchange only (the -k name is the connector name)
+# Free tests on one exchange only (the -k name is the connector name)
 pytest test/e2e_tests/ -v -k wazirx
 
-# One specific test across all exchanges
+# Paid tests on one exchange only
+pytest test/e2e_tests/ -v -k wazirx --paid
+
+# One specific free test across all exchanges
 pytest test/e2e_tests/ -v -k test_01_orderbook
 
-# One test on one exchange
+# One free test on one exchange
 pytest test/e2e_tests/ -v -k "wazirx and test_02"
+
+# One paid test on one exchange (test 08 needs 07 in the same run)
+pytest test/e2e_tests/ -v -k "wazirx and (test_07 or test_08)" --paid
 
 # Stop at first failure
 pytest test/e2e_tests/ -v -x
@@ -205,6 +239,11 @@ pytest test/e2e_tests/ -v -x
 # Show print/log output
 pytest test/e2e_tests/ -v -s
 ```
+
+Every test in `test_connector_e2e.py` is marked `@pytest.mark.free` or
+`@pytest.mark.paid(round_trips=N)` (N = buy-and-sells it makes); `conftest.py` picks the
+tests from those marks, and stops the run if a test has neither. A new test that places
+an order which can fill must be marked `paid`.
 
 > **Important**: Run from the repo root so Python finds the `hummingbot` package.
 > The `test/e2e_tests/pytest.ini` is picked up automatically as the rootdir config
@@ -214,22 +253,22 @@ pytest test/e2e_tests/ -v -s
 
 ## The 10 Tests
 
-| # | Name | What it checks |
-|---|---|---|
-| 01 | `test_01_orderbook_matches_in_memory` | Order book has bids below asks; spread is positive |
-| 02 | `test_02_create_order_then_fetch_by_id` | `buy()` returns a client ID that appears in `in_flight_orders` |
-| 03 | `test_03_active_orders_contain_created_order` | Created order is listed in `in_flight_orders` |
-| 04 | `test_04_cancel_order_verify_cancelled` | `cancel()` removes order from `in_flight_orders` (or marks done) |
-| 05 | `test_05_cancel_all_orders` | `cancel_all()` clears all open orders |
-| 06 | `test_06_edit_order_price_changed` | `cancel()` + new `buy()` at different price reflects changed price |
-| 07 | `test_07_balance_then_limit_sell_check_balance` | `get_available_balance()` decreases after a limit sell is placed |
-| 08 | `test_08_fetch_trades_match_in_memory` | `OrderFilledEvent`s collected during the session are internally consistent |
-| 09 | `test_09_last_trade_price_cache_matches_rest` | The order book's cached last-trade price is close to the REST last price |
-| 10 | `test_10_websocket_balance_update_isolated` | A filled order moves the cached balance through the user stream alone; the suite never calls the REST balance refresh |
+| # | Name | Costs money? | What it checks |
+|---|---|---|---|
+| 01 | `test_01_orderbook_matches_in_memory` | Free (places no order) | Order book has bids below asks; spread is positive |
+| 02 | `test_02_create_order_then_fetch_by_id` | Free | `buy()` returns a client ID that appears in `in_flight_orders` |
+| 03 | `test_03_active_orders_contain_created_order` | Free | Created order is listed in `in_flight_orders` |
+| 04 | `test_04_cancel_order_verify_cancelled` | Free | `cancel()` removes order from `in_flight_orders` (or marks done) |
+| 05 | `test_05_cancel_all_orders` | Free | `cancel_all()` clears all open orders |
+| 06 | `test_06_edit_order_price_changed` | Free | `cancel()` + new `buy()` at different price reflects changed price |
+| 07 | `test_07_balance_then_limit_sell_check_balance` | **Paid**: one buy-and-sell | `get_available_balance()` decreases after a limit sell is placed |
+| 08 | `test_08_fetch_trades_match_in_memory` | **Paid**: places no order, but checks the fills of 07, so it runs with it | `OrderFilledEvent`s collected during the session are internally consistent |
+| 09 | `test_09_last_trade_price_cache_matches_rest` | Free (places no order) | The order book's cached last-trade price is close to the REST last price |
+| 10 | `test_10_websocket_balance_update_isolated` | **Paid**: one buy-and-sell | A filled order moves the cached balance through the user stream alone; the suite never calls the REST balance refresh |
 
-Most orders are placed **well away from the market** (configurable `BUY_PRICE_OFFSET` /
-`SELL_PRICE_OFFSET`) so they do not fill. **Tests 07 and 10 are the exception:** they
-trade at the market. Test 07 buys the base asset only when the account holds less than
+Free tests place their orders **well away from the market** (configurable `BUY_PRICE_OFFSET` /
+`SELL_PRICE_OFFSET`) so they do not fill. **The paid tests 07 and 10 are the exception:** they
+trade at the market, and run only with `--paid`. Test 07 buys the base asset only when the account holds less than
 `LIMIT_SELL_AMOUNT`, but it always ends by selling `LIMIT_SELL_AMOUNT` at the market:
 when the account already holds the base asset, it sells some of yours. Test 10 buys
 `LIMIT_SELL_AMOUNT` too and sells back what it bought. These fills cost real money: the
@@ -262,7 +301,8 @@ MYEXCHANGE_CRED_my_exchange_secret_key=YOUR_SECRET
 ```
 
 The test parametrization picks up every block where `TEST_{KEY}=true`
-automatically on the next run.
+automatically on the next run. Run the free tests on it first (`-k my_exchange`); add
+`--paid` only once they pass and you accept the estimated cost.
 
 ---
 
@@ -380,10 +420,13 @@ running:
     BINANCE_CRED_binance_api_secret=${{ secrets.BINANCE_API_SECRET }}
     EOF
 
-- name: Run E2E tests
+- name: Run E2E tests (free: no order fills)
   run: |
     conda run -n hummingbot pytest test/e2e_tests/ -v
 ```
+
+That job spends nothing. A paid job (`pytest test/e2e_tests/ -v --paid`) spends real
+money on every run, so add one only on purpose, e.g. as a manually triggered workflow.
 
 Credentials exist **only** in the ephemeral `.env` file for the duration of the
 job — they are never exported into the shell environment.

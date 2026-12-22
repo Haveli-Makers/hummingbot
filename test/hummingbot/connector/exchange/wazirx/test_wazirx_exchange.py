@@ -931,6 +931,49 @@ async def test_format_trading_rules_with_dict_input():
 
 
 @pytest.mark.asyncio
+async def test_size_step_comes_from_base_precision_without_a_lot_size_filter():
+    # WazirX's exchangeInfo has no LOT_SIZE filter: btcinr as in its API docs.
+    exchange = WazirxExchange("k", "s", trading_pairs=["BTC-INR"])
+    rules = await exchange._format_trading_rules([{
+        "symbol": "btcinr", "status": "trading", "baseAsset": "btc", "quoteAsset": "inr",
+        "baseAssetPrecision": 5, "quoteAssetPrecision": 0,
+        "filters": [{"filterType": "PRICE_FILTER", "minPrice": "1", "tickSize": "1"}],
+    }])
+
+    rule = rules[0]
+    assert rule.min_base_amount_increment == Decimal("0.00001")
+    assert rule.min_order_size == Decimal("0.00001")
+    assert rule.min_price_increment == Decimal("1")
+    # The connector now sends what WazirX stores, instead of 8 decimals it rounds away.
+    exchange._trading_rules = {"BTC-INR": rule}
+    assert exchange.quantize_order_amount("BTC-INR", Decimal("0.00001159")) == Decimal("0.00001")
+
+
+@pytest.mark.asyncio
+async def test_a_lot_size_filter_still_wins_over_base_precision():
+    exchange = WazirxExchange("k", "s", trading_pairs=["BTC-INR"])
+    rules = await exchange._format_trading_rules([{
+        "symbol": "btcinr", "baseAsset": "btc", "quoteAsset": "inr", "baseAssetPrecision": 5,
+        "filters": [{"filterType": "LOT_SIZE", "minQty": "0.002", "maxQty": "10", "stepSize": "0.001"}],
+    }])
+
+    assert rules[0].min_base_amount_increment == Decimal("0.001")
+    assert rules[0].min_order_size == Decimal("0.002")
+
+
+@pytest.mark.parametrize("places, step", [
+    (0, Decimal("1")),
+    (2, Decimal("0.01")),
+    ("4", Decimal("0.0001")),
+    (None, Decimal("1e-8")),
+    ("not a number", Decimal("1e-8")),
+    (-1, Decimal("1e-8")),
+])
+def test_precision_step(places, step):
+    assert WazirxExchange._precision_step(places) == step
+
+
+@pytest.mark.asyncio
 async def test_get_last_traded_prices_list_response():
     """Test that list responses are not processed (only dict responses are supported)."""
     exchange = WazirxExchange("k", "s", trading_pairs=["BTC-USDT"])

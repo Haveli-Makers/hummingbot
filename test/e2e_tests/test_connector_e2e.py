@@ -21,6 +21,11 @@ Configuration
 Copy  test/e2e_tests/.env.example → test/e2e_tests/.env  and fill in values.
 Enable an exchange:  TEST_{NAME}=true
 Credentials:         {NAME}_CRED_{exact_connector_param}=value
+Order sizes:         leave {NAME}_LIMIT_BUY_AMOUNT / _LIMIT_SELL_AMOUNT empty and
+                     they are sized from the exchange's own rules once connected:
+                     the smallest orders it accepts (see order_sizing.py).
+Cheapest pair:       {NAME}_PAIR_CANDIDATES=BTC-INR,ETH-INR,USDT-INR picks the one
+                     whose fill round trip costs the least.
 
 Run all enabled exchanges:
     pytest test/e2e_tests/ -v
@@ -33,10 +38,11 @@ import asyncio
 import logging
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from test.e2e_tests import order_sizing as sizing
 from typing import Dict, List, Optional
 
 import pytest
@@ -116,8 +122,11 @@ class ExchangeConfig:
     key: str
     connector_name: str
     trading_pair: str
-    limit_buy_amount: Decimal
-    limit_sell_amount: Decimal
+    # Resting buys of tests 02-06; they never fill. None until the fixture sizes it.
+    limit_buy_amount: Optional[Decimal]
+    # Bought and sold back by tests 07 and 10: the only orders that cost money.
+    # None until the fixture sizes it.
+    limit_sell_amount: Optional[Decimal]
     buy_price_offset: float
     sell_price_offset: float
     edit_price_multiplier: float
@@ -129,6 +138,22 @@ class ExchangeConfig:
     # (CoinSwitch). For every other connector an empty REST trade history is a
     # real failure of the fill pipeline and must fail the suite, not skip it.
     no_rest_trade_history: bool = False
+    # Pairs to choose from; the fixture sets trading_pair to the cheapest one.
+    pair_candidates: List[str] = field(default_factory=list)
+    # Raises the minimum order value the sizing aims for (in quote currency).
+    min_order_value: Optional[Decimal] = None
+    # True when the fixture sized at least one amount from the exchange's rules.
+    auto_sized: bool = False
+
+
+def _env_decimal(name: str) -> Optional[Decimal]:
+    raw = (_env.get(name) or "").strip()
+    return Decimal(raw) if raw else None
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = (_env.get(name) or "").strip()
+    return float(raw) if raw else default
 
 
 def _get_configured_exchanges() -> List[ExchangeConfig]:
@@ -145,15 +170,20 @@ def _get_configured_exchanges() -> List[ExchangeConfig]:
         for k, v in _env.items():
             if k.startswith(cred_pfx) and v and v.strip():
                 credentials[k[len(cred_pfx):]] = v.strip()
+        candidates = sizing.parse_pair_list(_env.get(f"{pfx}PAIR_CANDIDATES"))
+        trading_pair = (_env.get(f"{pfx}TRADING_PAIR") or "").strip().upper() or "ETH-USDT"
         configs.append(ExchangeConfig(
             key=key,
             connector_name=_env.get(f"{pfx}CONNECTOR_NAME") or key.lower(),
-            trading_pair=_env.get(f"{pfx}TRADING_PAIR") or "ETH-USDT",
-            limit_buy_amount=Decimal(_env.get(f"{pfx}LIMIT_BUY_AMOUNT") or "0.001"),
-            limit_sell_amount=Decimal(_env.get(f"{pfx}LIMIT_SELL_AMOUNT") or "0.001"),
-            buy_price_offset=float(_env.get(f"{pfx}BUY_PRICE_OFFSET") or "0.80"),
-            sell_price_offset=float(_env.get(f"{pfx}SELL_PRICE_OFFSET") or "1.20"),
-            edit_price_multiplier=float(_env.get(f"{pfx}EDIT_PRICE_MULTIPLIER") or "0.78"),
+            # With candidates this is provisional until the fixture picks one.
+            trading_pair=candidates[0] if candidates else trading_pair,
+            limit_buy_amount=_env_decimal(f"{pfx}LIMIT_BUY_AMOUNT"),
+            limit_sell_amount=_env_decimal(f"{pfx}LIMIT_SELL_AMOUNT"),
+            buy_price_offset=_env_float(f"{pfx}BUY_PRICE_OFFSET", sizing.AUTO_BUY_PRICE_OFFSET),
+            sell_price_offset=_env_float(f"{pfx}SELL_PRICE_OFFSET", sizing.AUTO_SELL_PRICE_OFFSET),
+            edit_price_multiplier=_env_float(f"{pfx}EDIT_PRICE_MULTIPLIER", sizing.AUTO_EDIT_PRICE_MULTIPLIER),
+            pair_candidates=candidates if len(candidates) > 1 else [],
+            min_order_value=_env_decimal(f"{pfx}MIN_ORDER_VALUE"),
             credentials=credentials,
             order_propagation_wait=int(_env.get(f"{pfx}ORDER_PROPAGATION_WAIT") or str(_DEFAULT_ORDER_WAIT)),
             cancel_propagation_wait=int(_env.get(f"{pfx}CANCEL_PROPAGATION_WAIT") or str(_DEFAULT_CANCEL_WAIT)),
@@ -519,6 +549,16 @@ async def assert_sufficient_balance(
         cx.log_check(f"{quote}_balance_for_buy",
                      actual=f"{available:.4f}", expected=f">= {required:.4f}")
         if available < required:
+            if cx.cfg.auto_sized:
+                pytest.skip(
+                    f"\n[{cx.cfg.connector_name}] Insufficient {quote} for buy order.\n\n"
+                    f"  Order needs : {required:.4f} {quote}  "
+                    f"({amount} {base} × {price:.2f} {quote}/{base})\n"
+                    f"  Account has : {available:.4f} {quote}\n\n"
+                    f"  The amount is already the smallest order {cx.cfg.connector_name} accepts "
+                    f"(sized from its trading rules), so a smaller one would be rejected.\n"
+                    f"  FIX — add {quote} to the account."
+                )
             max_safe = available / price if price > 0 else Decimal("0")
             pytest.skip(
                 f"\n[{cx.cfg.connector_name}] Insufficient {quote} for buy order.\n\n"
@@ -534,6 +574,14 @@ async def assert_sufficient_balance(
         cx.log_check(f"{base}_balance_for_sell",
                      actual=f"{available:.8f}", expected=f">= {amount:.8f}")
         if available < amount:
+            if cx.cfg.auto_sized:
+                pytest.skip(
+                    f"\n[{cx.cfg.connector_name}] Insufficient {base} for sell order.\n\n"
+                    f"  Order needs : {amount:.8f} {base}\n"
+                    f"  Account has : {available:.8f} {base}\n\n"
+                    f"  The amount is already the smallest order {cx.cfg.connector_name} accepts, "
+                    f"so a smaller one would be rejected."
+                )
             pytest.skip(
                 f"\n[{cx.cfg.connector_name}] Insufficient {base} for sell order.\n\n"
                 f"  Order needs : {amount:.8f} {base}\n"
@@ -911,6 +959,157 @@ async def _capture_fills(cx: ConnectorWrapper, client_order_id: Optional[str] = 
     return len(cx.collected_fills)
 
 
+# ─── Automatic order sizing ───────────────────────────────────────────────────
+# Runs once the connector is ready: every input comes from the exchange through
+# the connector (trading rules, order books, fee rates, balances), so it adds no
+# API calls. The maths lives in order_sizing.py.
+
+
+def _book_levels(connector, trading_pair: str):
+    """(bids, asks) of a pair's cached order book as (price, amount) Decimals, best first."""
+    book = connector.get_order_book(trading_pair)
+    bids = [(Decimal(str(e.price)), Decimal(str(e.amount))) for e in book.bid_entries()]
+    asks = [(Decimal(str(e.price)), Decimal(str(e.amount))) for e in book.ask_entries()]
+    return bids, asks
+
+
+def _taker_fee(connector, name: str, base: str, quote: str, side: TradeType,
+               amount: Decimal, price: Decimal) -> Decimal:
+    """The connector's taker fee rate for a pair, or 0 (with a warning) if it can't say."""
+    try:
+        fee = connector.get_fee(base, quote, OrderType.LIMIT, side, amount, price, is_maker=False)
+        return Decimal(str(fee.percent or 0))
+    except Exception as exc:
+        _log.warning(f"[{name}]   no {side.name} fee rate for {base}-{quote} ({exc!r}); costing it at 0")
+        return Decimal("0")
+
+
+def _estimate_pair(connector, cfg: ExchangeConfig, trading_pair: str) -> Optional[sizing.PairEstimate]:
+    """Order sizes and fill round-trip cost for one pair, or None if it has no rule or no book."""
+    name = cfg.connector_name
+    rule = connector.trading_rules.get(trading_pair)
+    try:
+        bids, asks = _book_levels(connector, trading_pair)
+    except Exception as exc:
+        _log.warning(f"[{name}]   {trading_pair}: no order book ({exc!r})")
+        return None
+    if rule is None or not bids or not asks:
+        _log.warning(f"[{name}]   {trading_pair}: skipped — "
+                     f"{'no trading rule' if rule is None else 'one side of the order book is empty'}")
+        return None
+
+    base, quote = trading_pair.split("-")
+    min_value, source = sizing.min_order_value(
+        name, quote, [rule.min_notional_size, rule.min_order_value], cfg.min_order_value)
+    step = rule.min_base_amount_increment
+    best_bid, best_ask = bids[0][0], asks[0][0]
+    mid = (best_bid + best_ask) / 2
+    buy_fee = _taker_fee(connector, name, base, quote, TradeType.BUY, step, best_ask)
+    sell_fee = _taker_fee(connector, name, base, quote, TradeType.SELL, step, best_bid)
+
+    resting = (cfg.limit_buy_amount if cfg.limit_buy_amount is not None else
+               sizing.resting_buy_amount(min_value, mid, cfg.buy_price_offset, step, rule.min_order_size))
+    fill = (cfg.limit_sell_amount if cfg.limit_sell_amount is not None else
+            sizing.fill_amount(min_value, best_bid, step, rule.min_order_size, buy_fee))
+    cost = sizing.round_trip_cost(fill, asks, bids, buy_fee, sell_fee,
+                                  sizing.SELL_TAX_BY_QUOTE.get(quote, Decimal("0")))
+    estimate = sizing.PairEstimate(
+        trading_pair=trading_pair,
+        min_order_value=min_value,
+        min_value_source=source,
+        resting_amount=resting,
+        fill_amount=fill,
+        best_bid=best_bid,
+        best_ask=best_ask,
+        round_trip_cost=cost,
+        quote_needed=sizing.quote_needed(resting, mid * Decimal(str(cfg.buy_price_offset)), fill, best_ask),
+        quote_available=connector.get_available_balance(quote),
+        base_available=connector.get_available_balance(base),
+    )
+    _log.info(
+        f"[{name}]   {trading_pair}: min order {min_value} {quote} ({source}), size step {step}, "
+        f"fees buy {buy_fee} / sell {sell_fee}, bid {best_bid} ask {best_ask} "
+        f"(spread {estimate.spread_pct:.3f}%), fill {fill} {base} ≈ {fill * best_bid:.2f} {quote}, "
+        f"round trip ≈ {'too thin to price' if cost is None else f'{cost:.4f} {quote}'}, "
+        f"needs {estimate.quote_needed:.2f} {quote}, has {estimate.quote_available:.2f}, "
+        f"holds {estimate.base_available} {base}"
+    )
+    return estimate
+
+
+def _passed_over_reason(estimate: sizing.PairEstimate) -> str:
+    reasons = []
+    if estimate.holds_base:
+        reasons.append(f"the account holds {estimate.base_available} {estimate.base}, "
+                       f"so test 07 would sell some of it")
+    if not estimate.affordable:
+        reasons.append(f"balance too low (needs {estimate.quote_needed:.2f} {estimate.quote})")
+    return "; ".join(reasons)
+
+
+def _auto_configure(connector, cfg: ExchangeConfig) -> None:
+    """
+    Pick the trading pair (when there are candidates) and size every order amount
+    .env leaves empty. Raises ValueError when that can't be done.
+    """
+    name = cfg.connector_name
+    pairs = cfg.pair_candidates or [cfg.trading_pair]
+    _log.info(f"[{name}] ══ AUTO SIZING ══ pairs={pairs}")
+    estimates = [e for e in (_estimate_pair(connector, cfg, p) for p in pairs) if e is not None]
+
+    amounts_needed = cfg.limit_buy_amount is None or cfg.limit_sell_amount is None
+    if not estimates:
+        if amounts_needed or cfg.pair_candidates:
+            raise ValueError(
+                f"could not size orders: no trading rule or order book for {pairs}. "
+                f"Set {cfg.key}_LIMIT_BUY_AMOUNT and {cfg.key}_LIMIT_SELL_AMOUNT in .env.")
+        _log.info(f"[{name}]   amounts come from .env; no cost estimate")
+        return
+
+    chosen = sizing.choose_pair(estimates) if cfg.pair_candidates else estimates[0]
+    if cfg.pair_candidates:
+        cheaper = [e for e in estimates if e is not chosen and e.round_trip_cost is not None
+                   and e.round_trip_cost < chosen.round_trip_cost]
+        _log.info(f"[{name}]   chosen pair: {chosen.trading_pair} "
+                  f"({'cheapest fill round trip the tests can use' if cheaper else 'cheapest fill round trip'}"
+                  f"{'' if chosen.affordable else ' — no candidate is affordable'})")
+        for other in cheaper:
+            _log.info(f"[{name}]   passed over cheaper {other.trading_pair}: {_passed_over_reason(other)}")
+    cfg.trading_pair = chosen.trading_pair
+    base, quote = chosen.trading_pair.split("-")
+
+    if chosen.min_order_value <= 0 and amounts_needed:
+        _log.warning(
+            f"[{name}]   the exchange publishes no minimum order value for {chosen.trading_pair}; "
+            f"amounts are its minimum size. If orders are rejected, set {cfg.key}_MIN_ORDER_VALUE.")
+    if not chosen.affordable:
+        _log.warning(f"[{name}]   balance is short: tests need {chosen.quote_needed:.2f} {quote}, "
+                     f"account has {chosen.quote_available:.2f}")
+    if chosen.holds_base:
+        _log.warning(f"[{name}]   the account holds {chosen.base_available} {base}: test 07 will skip its "
+                     f"buy and sell {chosen.fill_amount} {base} of it")
+
+    sources = {}
+    for attr, amount in (("limit_buy_amount", chosen.resting_amount),
+                         ("limit_sell_amount", chosen.fill_amount)):
+        if getattr(cfg, attr) is None:
+            setattr(cfg, attr, amount)
+            sources[attr] = "auto"
+            cfg.auto_sized = True
+        else:
+            sources[attr] = ".env"
+    _log.info(f"[{name}]   LIMIT_BUY_AMOUNT  = {cfg.limit_buy_amount} {base} ({sources['limit_buy_amount']}; "
+              f"resting buys of tests 02-06, never filled)")
+    _log.info(f"[{name}]   LIMIT_SELL_AMOUNT = {cfg.limit_sell_amount} {base} ({sources['limit_sell_amount']}; "
+              f"bought and sold back by tests 07 and 10)")
+    _log.info(f"[{name}]   offsets: buy {cfg.buy_price_offset}  sell {cfg.sell_price_offset}  "
+              f"edit {cfg.edit_price_multiplier}")
+    if chosen.round_trip_cost is not None:
+        _log.info(f"[{name}]   estimated cost: ≈ {chosen.round_trip_cost:.4f} {quote} per fill round trip, "
+                  f"≈ {2 * chosen.round_trip_cost:.4f} {quote} for tests 07 + 10 "
+                  f"(test 07 buys only when the account holds less than LIMIT_SELL_AMOUNT {base})")
+
+
 # ─── Fixtures ─────────────────────────────────────────────────────────────────
 
 _FIXTURE_PARAMS = CONFIGURED_EXCHANGES if CONFIGURED_EXCHANGES else [None]
@@ -938,8 +1137,10 @@ async def cx(request) -> ConnectorWrapper:
     if cfg is None:
         pytest.skip("No exchanges enabled. Copy .env.example → .env and set TEST_{NAME}=true")
 
+    pairs = cfg.pair_candidates or [cfg.trading_pair]
     _log.info(f"\n{'=' * 60}")
-    _log.info(f"FIXTURE SETUP: {cfg.connector_name}  pair={cfg.trading_pair}")
+    _log.info(f"FIXTURE SETUP: {cfg.connector_name}  "
+              f"{f'pair candidates={pairs}' if cfg.pair_candidates else f'pair={cfg.trading_pair}'}")
     _log.info(f"  order_wait={cfg.order_propagation_wait}s  cancel_wait={cfg.cancel_propagation_wait}s")
     _log.info(f"  credentials: {list(cfg.credentials.keys())}")
 
@@ -956,14 +1157,41 @@ async def cx(request) -> ConnectorWrapper:
             f"Add {cfg.key}_CRED_<param>=<value> entries to .env."
         )
 
+    # Amounts are in the base coin, which differs from candidate to candidate.
+    if cfg.pair_candidates and (cfg.limit_buy_amount is not None or cfg.limit_sell_amount is not None):
+        pytest.skip(
+            f"[{cfg.connector_name}] {cfg.key}_PAIR_CANDIDATES is set together with "
+            f"{cfg.key}_LIMIT_BUY_AMOUNT / _LIMIT_SELL_AMOUNT. Those amounts are in one pair's "
+            f"base coin, so leave them empty to size orders for whichever pair is chosen."
+        )
+
     conn_setting = all_settings[cfg.connector_name]
+    # With candidates, every one is subscribed so its book and rules can be
+    # compared; the tests then trade only the chosen pair.
     init_params = conn_setting.conn_init_parameters(
-        trading_pairs=[cfg.trading_pair],
+        trading_pairs=pairs,
         trading_required=True,
         api_keys=cfg.credentials,
     )
     connector_class = get_connector_class(cfg.connector_name)
     connector = connector_class(**init_params)
+
+    # A pair the exchange doesn't list would keep the connector from ever
+    # getting ready, so check the candidates first and name the bad ones.
+    if cfg.pair_candidates:
+        try:
+            listed = set(await connector.all_trading_pairs())
+        except Exception as exc:
+            listed = set()
+            _log.warning(f"[{cfg.connector_name}] could not list trading pairs ({exc!r})")
+        unlisted = [p for p in pairs if listed and p not in listed]
+        if unlisted:
+            pytest.skip(
+                f"[{cfg.connector_name}] {cfg.key}_PAIR_CANDIDATES has pairs "
+                f"{cfg.connector_name} doesn't list: {unlisted}. Remove them from .env."
+            )
+        if not listed:
+            _log.warning(f"[{cfg.connector_name}] pair list is empty; candidates not checked")
 
     await connector.start_network()
     _log.info(f"[{cfg.connector_name}] start_network() called")
@@ -1105,6 +1333,13 @@ async def cx(request) -> ConnectorWrapper:
             f"  2. Ensure the API key has 'Read' AND 'Trade' permissions.\n"
             f"  3. If the account genuinely has zero assets, fund it before testing."
         )
+
+    try:
+        _auto_configure(connector, cfg)
+    except ValueError as exc:
+        _log.error(f"[{cfg.connector_name}] AUTO SIZING FAILED: {exc}")
+        await connector.stop_network()
+        pytest.skip(f"[{cfg.connector_name}] Auto sizing failed: {exc}")
 
     wrapper = ConnectorWrapper(connector, cfg)
     _log.info(f"[{cfg.connector_name}] Fixture ready — yielding to tests\n")
@@ -1813,10 +2048,14 @@ class TestConnectorE2E:
         _, asks = get_orderbook_snapshot(cx)
         assert asks, f"Ask side empty for {cx.cfg.trading_pair} — cannot place taker buy"
         taker_price = round(Decimal(str(asks[0].price)) * Decimal("1.01"), 8)
-        est_cost = cx.cfg.limit_buy_amount * Decimal(str(asks[0].price))
+        # Like test 07, this fills and sells back, so it uses the fill amount:
+        # sized so the sell-back at bid - 1% still clears the exchange minimum.
+        fill_amount = cx.cfg.limit_sell_amount
+        cx.log_value("ws_fill_amount", fill_amount)
+        est_cost = fill_amount * Decimal(str(asks[0].price))
 
         # REST-accurate baseline for the (non-zero) quote balance.
-        await assert_sufficient_balance(cx, TradeType.BUY, cx.cfg.limit_buy_amount, taker_price)
+        await assert_sufficient_balance(cx, TradeType.BUY, fill_amount, taker_price)
         baseline_quote = cx.connector.get_available_balance(quote)
         cx.log_value("ws_baseline_quote", f"{baseline_quote} {quote}")
         cx.log_value("ws_taker_price", taker_price)
@@ -1825,7 +2064,7 @@ class TestConnectorE2E:
         buy_id: Optional[str] = None
         try:
             buy_id = cx.connector.buy(
-                cx.cfg.trading_pair, cx.cfg.limit_buy_amount, OrderType.LIMIT, taker_price,
+                cx.cfg.trading_pair, fill_amount, OrderType.LIMIT, taker_price,
             )
             cx.log_value("ws_taker_buy_id", buy_id)
 
@@ -1901,7 +2140,7 @@ class TestConnectorE2E:
                     pass
             # Sell back any base token acquired so the account is left as found.
             avail_base = cx.connector.get_available_balance(base)
-            amount_back = min(avail_base, cx.cfg.limit_buy_amount)
+            amount_back = min(avail_base, fill_amount)
             if amount_back > Decimal("0"):
                 bids, _ = get_orderbook_snapshot(cx)
                 if bids:

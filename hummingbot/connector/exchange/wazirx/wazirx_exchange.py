@@ -546,11 +546,16 @@ class WazirxExchange(ExchangePyBase):
                     (f for f in filters if f.get("filterType") in ["MIN_NOTIONAL", "NOTIONAL"]),
                     {},
                 )
+                # WazirX sends no LOT_SIZE filter, only PRICE_FILTER, so the size step
+                # comes from baseAssetPrecision (BTC-INR: 5 places, 0.00001 BTC). A finer
+                # step lets an amount carry decimals WazirX rounds away: 0.00001159 BTC
+                # would become 0.00001 (~₹45), under the ₹50 minimum, and be refused.
+                precision_step = self._precision_step(rule.get("baseAssetPrecision"))
 
                 try:
-                    min_order_size = Decimal(lot_size_filter.get("minQty", "1e-8"))
+                    min_order_size = Decimal(lot_size_filter.get("minQty", precision_step))
                 except Exception:
-                    min_order_size = Decimal("1e-8")
+                    min_order_size = precision_step
 
                 try:
                     max_order_size = Decimal(lot_size_filter.get("maxQty", "1e8"))
@@ -563,9 +568,9 @@ class WazirxExchange(ExchangePyBase):
                     tick_size = Decimal("1e-8")
 
                 try:
-                    step_size = Decimal(lot_size_filter.get("stepSize", "1e-8"))
+                    step_size = Decimal(lot_size_filter.get("stepSize", precision_step))
                 except Exception:
-                    step_size = Decimal("1e-8")
+                    step_size = precision_step
 
                 try:
                     min_notional = Decimal(min_notional_filter.get("minNotional", "0"))
@@ -586,6 +591,17 @@ class WazirxExchange(ExchangePyBase):
                 self.logger().exception(f"Error parsing the trading pair rule {rule}. Skipping.")
 
         return retval
+
+    @staticmethod
+    def _precision_step(places: Any) -> Decimal:
+        """One unit in the last of `places` decimal places (5 → 0.00001); 1e-8 if it is missing or invalid."""
+        try:
+            places = int(places)
+        except (TypeError, ValueError):
+            return Decimal("1e-8")
+        if places < 0:
+            return Decimal("1e-8")
+        return Decimal(1).scaleb(-places)
 
     async def _update_trading_fees(self):
         return

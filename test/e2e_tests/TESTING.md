@@ -84,13 +84,18 @@ KUCOIN_CRED_kucoin_passphrase=mypassphrase
 
 ### 4. Optional overrides per exchange
 
+Order sizes and price offsets are worked out for you; set one only to force it
+(see [Automatic order sizing](#automatic-order-sizing) below).
+
 ```ini
 BINANCE_TRADING_PAIR=BTC-USDT          # default: ETH-USDT
-BINANCE_LIMIT_BUY_AMOUNT=0.001         # order size in base asset
-BINANCE_LIMIT_SELL_AMOUNT=0.001
-BINANCE_BUY_PRICE_OFFSET=0.80          # fraction of mid-price (0.80 = 20% below)
-BINANCE_SELL_PRICE_OFFSET=1.20         # fraction of mid-price (1.20 = 20% above)
-BINANCE_EDIT_PRICE_MULTIPLIER=0.78     # applied to buy price in edit test
+BINANCE_PAIR_CANDIDATES=               # e.g. BTC-USDT,ETH-USDT: test the cheapest one
+BINANCE_LIMIT_BUY_AMOUNT=              # empty = automatic; in the base asset
+BINANCE_LIMIT_SELL_AMOUNT=             # empty = automatic; in the base asset
+BINANCE_MIN_ORDER_VALUE=               # raises the minimum the sizing aims for (quote)
+BINANCE_BUY_PRICE_OFFSET=              # empty = 0.95 (5% below mid)
+BINANCE_SELL_PRICE_OFFSET=             # empty = 1.05 (5% above mid)
+BINANCE_EDIT_PRICE_MULTIPLIER=         # empty = 0.94 (test 06 moves the buy up to 0.96)
 
 # Per-exchange timing (override global defaults)
 BINANCE_ORDER_PROPAGATION_WAIT=10      # seconds to wait for order in in_flight_orders
@@ -116,6 +121,39 @@ REST trade history. When REST returns nothing:
 
 Skipping unconditionally would hide a genuinely broken fill path on CoinDCX/WazirX
 behind the same warning that is legitimate for CoinSwitch and CSX.
+
+#### Automatic order sizing
+
+Only tests 07 and 10 cost money: each buys at the ask and sells the same amount back
+at the bid, paying roughly *order value × (spread + fees + 1% TDS on INR sells)*. So the
+suite makes those orders as small as the exchange allows. Once the connector is ready
+it reads, from the connector's own trading rules, order book and fee rates:
+
+* **Minimum order value** — the higher of the exchange's published minimum and the
+  two minimums the exchanges enforce without publishing them: WazirX ₹50, CSX ₹60
+  (`UNPUBLISHED_MIN_ORDER_VALUE` in `order_sizing.py`). `{KEY}_MIN_ORDER_VALUE` raises it,
+  for when an exchange raises its minimum before the table is updated.
+* **Size step** — amounts are rounded **up** to it, so they never fall under the minimum.
+
+Then it sizes, each with 3% head-room for price moves during the run:
+
+| Setting | Used by | Sized so that |
+|---|---|---|
+| `LIMIT_BUY_AMOUNT` | Resting buys of tests 02–06 (never fill) | the buy at `BUY_PRICE_OFFSET × mid` clears the minimum |
+| `LIMIT_SELL_AMOUNT` | Tests 07 and 10: bought, then sold back | the sell-back at best bid − 1%, after a buy fee, still clears the minimum, so no coin is left stranded |
+
+The log's `AUTO SIZING` section shows every input, the amounts chosen and the
+estimated cost of tests 07 + 10. A value set in `.env` is used as given.
+
+**Cheapest pair.** `{KEY}_PAIR_CANDIDATES=BTC-INR,ETH-INR,USDT-INR` subscribes to every
+candidate, prices each one's fill round trip from its live order book (walking the
+book when the top level is too small), and tests the cheapest one the account can
+fund. It passes over a pair whose coin the account already holds (a fill order's
+worth or more): test 07 would skip its own buy and sell your coins instead. Such a
+pair is used only when every affordable candidate is held, with a warning in the log.
+`TRADING_PAIR` is then ignored. Rules: candidates share one quote currency (costs
+are compared in it), the amounts stay empty (they would be in one pair's coin), and a
+pair the exchange doesn't list stops the run with its name.
 
 ### 5. The five INR exchanges
 
@@ -194,8 +232,9 @@ Most orders are placed **well away from the market** (configurable `BUY_PRICE_OF
 trade at the market. Test 07 buys the base asset only when the account holds less than
 `LIMIT_SELL_AMOUNT`, but it always ends by selling `LIMIT_SELL_AMOUNT` at the market:
 when the account already holds the base asset, it sells some of yours. Test 10 buys
-`LIMIT_BUY_AMOUNT` and sells back what it bought. These fills cost real money: the
-spread, the fees, and on INR sells 1% TDS. Teardown cancels the orders this run placed;
+`LIMIT_SELL_AMOUNT` too and sells back what it bought. These fills cost real money: the
+spread, the fees, and on INR sells 1% TDS, which is why `LIMIT_SELL_AMOUNT` is sized to
+the exchange's minimum (see [Automatic order sizing](#automatic-order-sizing)). Teardown cancels the orders this run placed;
 `cancel_all()` only touches the connector's own orders, never others on the account.
 
 ---
@@ -211,13 +250,11 @@ TEST_MYEXCHANGE=true
 # 2. Set the hummingbot connector ID (must be registered in AllConnectorSettings)
 MYEXCHANGE_CONNECTOR_NAME=my_exchange
 
-# 3. Trading pair and order sizes
+# 3. Trading pair (order sizes and offsets are automatic)
 MYEXCHANGE_TRADING_PAIR=ETH-USDT
-MYEXCHANGE_LIMIT_BUY_AMOUNT=0.001
-MYEXCHANGE_LIMIT_SELL_AMOUNT=0.001
-MYEXCHANGE_BUY_PRICE_OFFSET=0.80
-MYEXCHANGE_SELL_PRICE_OFFSET=1.20
-MYEXCHANGE_EDIT_PRICE_MULTIPLIER=0.78
+# If the exchange enforces a minimum order value its trading rules don't show,
+# add it to UNPUBLISHED_MIN_ORDER_VALUE in order_sizing.py, or set it here:
+# MYEXCHANGE_MIN_ORDER_VALUE=10
 
 # 4. Credentials (param names from hummingbot/connector/exchange/my_exchange/my_exchange_utils.py)
 MYEXCHANGE_CRED_my_exchange_api_key=YOUR_KEY

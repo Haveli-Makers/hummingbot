@@ -211,6 +211,40 @@ class WazirxAccountStreamTests(IsolatedAsyncioWrapperTestCase):
         self.assertIn("doesn't list every fill of order haveli-1 yet (filled 0 of 20, says the stream)", logs.output[0])
         self.assertEqual(Decimal("0"), order.executed_amount_base)
 
+    async def test_a_finished_orders_fills_rest_doesnt_list_in_time_are_taken_from_the_update(self):
+        # Without this the order would complete with too little filled: a cancelled order's fills are never read again,
+        # and a filled order is forgotten (CACHED_ORDER_TTL, 30 s) before the next REST check (60 s).
+        for state, filled, final_event in (("done", "70.0", "SellOrderCompletedEvent"),
+                                           ("cancel", "50.0", "OrderCancelledEvent")):
+            with self.subTest(state=state):
+                await self.asyncSetUp()
+                order = self.track()
+                self.rest_fills = [[self.fill(order, "1", "20")]] * self.exchange.FILL_READ_ATTEMPTS
+
+                with self.assertLogs(level="WARNING") as logs:
+                    self.send(CONSTANTS.ORDER_UPDATE_STREAM, order_update(state, filled=filled))
+                    await self.settle()
+
+                self.assertIn(f"recording the other {Decimal(filled) - 20:f}".rstrip("0").rstrip("."),
+                              " ".join(logs.output))
+                self.assertEqual(Decimal(filled), order.executed_amount_base)
+                self.assertEqual(["OrderFilledEvent", "OrderFilledEvent", final_event], self.event_names())
+                self.assertEqual(1631683058.0, order.order_fills[f"{ORDER_ID}-{filled}"].fill_timestamp)
+
+                # REST lists the rest at last: it is the same execution, so nothing is added.
+                self.rest_fills = [[self.fill(order, "1", "20"), self.fill(order, "2", str(Decimal(filled) - 20))]]
+                self.send(CONSTANTS.OWN_TRADE_STREAM, own_trade(2, "50.0"))
+                await self.settle()
+                self.assertEqual(Decimal(filled), order.executed_amount_base)
+                self.assertEqual(3, len(self.event_names()))
+
+    async def test_a_finished_order_with_an_unreadable_price_still_finishes(self):
+        order = self.track()
+        self.send(CONSTANTS.ORDER_UPDATE_STREAM, {**order_update("done", filled="70.0"), "p": "?", "v": "?"})
+        await self.settle()
+        self.assertEqual(OrderState.FILLED, order.current_state)
+        self.assertEqual(Decimal("350"), order.executed_amount_quote)  # at the order's own price
+
     async def test_one_read_at_a_time_per_order_and_one_more_for_news_during_it(self):
         order = self.track()
         self.rest_fills = [[self.fill(order, "1", "20")], [self.fill(order, "1", "20"), self.fill(order, "2", "30")]]

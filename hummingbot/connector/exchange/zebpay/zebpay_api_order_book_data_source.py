@@ -1,6 +1,6 @@
 import asyncio
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from hummingbot.connector.exchange.zebpay import zebpay_constants as CONSTANTS
 from hummingbot.connector.exchange.zebpay.zebpay_utils import unwrap_data
@@ -36,6 +36,8 @@ class ZebpayAPIOrderBookDataSource(OrderBookTrackerDataSource):
         self._connector = connector
         self._api_factory = api_factory
         self._domain = domain
+        # Per pair: sort key of the newest public trade already passed on.
+        self._last_trade_key: Dict[str, Tuple[float, int]] = {}
 
     def _time(self) -> float:
         return time.time()
@@ -167,13 +169,53 @@ class ZebpayAPIOrderBookDataSource(OrderBookTrackerDataSource):
                 if isinstance(trades_resp, Exception):
                     raise trades_resp
                 trades = unwrap_data(trades_resp)
-                trades = trades if isinstance(trades, list) else []
-                for trade in trades:
-                    if isinstance(trade, dict):
-                        trade["_trading_pair"] = trading_pair
-                        trade_queue.put_nowait(trade)
+                trades = [t for t in trades if isinstance(t, dict)] if isinstance(trades, list) else []
+                for trade in self._new_trades(trading_pair, trades):
+                    trade["_trading_pair"] = trading_pair
+                    trade_queue.put_nowait(trade)
             except Exception as exc:
                 self.logger().warning(f"Error fetching Zebpay trades for {trading_pair}: {exc}")
+
+    @staticmethod
+    def _trade_sort_key(trade: Dict[str, Any]) -> Tuple[float, int]:
+        """(timestamp in ms, numeric trade id). Zebpay ids are numeric and rise with time;
+        the id orders trades that share a millisecond, which happens live."""
+        try:
+            ts = float(trade.get("timestamp", trade.get("createdAt")) or 0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if 0 < ts < 1e12:
+            ts *= 1000  # seconds → ms
+        try:
+            trade_id = int(trade.get("id", trade.get("tradeId")))
+        except (TypeError, ValueError):
+            trade_id = -1
+        return ts, trade_id
+
+    def _new_trades(self, trading_pair: str, trades: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """
+        Return the trades not passed on yet, oldest first.
+
+        /market/trades returns the last day's trades NEWEST FIRST (live check: 52 trades
+        over ~24 h), and the same list comes back on every poll. The order book's
+        last_trade_price is just the last trade applied, and nothing downstream drops a
+        trade it has already seen. So pushing the response as it comes left the price on
+        the oldest trade, a day stale, and re-fired every trade event on every poll.
+
+        The first poll passes on only the newest trade: it sets the price without
+        replaying a day of history as fresh trades.
+        """
+        ordered = sorted(trades, key=self._trade_sort_key)
+        if not ordered:
+            return []
+        last_key = self._last_trade_key.get(trading_pair)
+        if last_key is None:
+            new = ordered[-1:]
+        else:
+            new = [t for t in ordered if self._trade_sort_key(t) > last_key]
+        if new:
+            self._last_trade_key[trading_pair] = self._trade_sort_key(new[-1])
+        return new
 
     async def _request_public_trades(self, trading_pair: str):
         """GET the recent public trades for one pair. Raises on failure (caller isolates)."""

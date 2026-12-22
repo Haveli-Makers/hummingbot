@@ -137,6 +137,14 @@ class WazirxUserStreamDataSourceTests(IsolatedAsyncioWrapperTestCase):
                                                   "the subscription: {'code': 401"))
         self.connector._sync_after_user_stream_gap.assert_not_awaited()
 
+    async def test_stopping_doesnt_wait_out_the_reconnect_delay(self):
+        self.connector._wazirx_request.side_effect = asyncio.CancelledError()
+        self.data_source._connected_websocket_assistant = AsyncMock()
+        self.data_source._sleep = AsyncMock()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.data_source.listen_for_user_stream(self.output)
+        self.data_source._sleep.assert_not_awaited()
+
     async def test_an_answer_without_an_auth_key_names_its_fields_only(self):
         self.connector._wazirx_request.return_value = {"timeout_duration": 1800, "auth_key": 12345}
         with self.assertRaises(IOError) as error:

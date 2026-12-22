@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 import aiohttp
 from bidict import bidict
 
+from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.constants import s_decimal_NaN
 from hummingbot.connector.exchange.wazirx import (
     wazirx_constants as CONSTANTS,
@@ -39,6 +40,25 @@ class WazirxAPIError(IOError):
         super().__init__(message)
         self.status = status
         self.code = code
+
+
+class WazirxOrderTracker(ClientOrderTracker):
+    """
+    Drops the real trades of an order whose fill was recorded in full from its terminal orderUpdate (see
+    WazirxExchange._record_outstanding_fill). They are the same execution under the venue's own trade id, which
+    the trade-id dedup can't match. Every fill path applies trades through here: the reads the account stream asks
+    for, the regular REST check, and any direct caller of _all_trade_updates_for_order, which itself still reports
+    what REST says.
+    """
+
+    def __init__(self, connector, synthesized_fill_order_ids: set):
+        super().__init__(connector=connector)
+        self._synthesized_fill_order_ids = synthesized_fill_order_ids
+
+    def process_trade_update(self, trade_update: TradeUpdate):
+        if trade_update.client_order_id in self._synthesized_fill_order_ids:
+            return
+        super().process_trade_update(trade_update)
 
 
 class WazirxExchange(ExchangePyBase):
@@ -97,6 +117,9 @@ class WazirxExchange(ExchangePyBase):
         self._stream_trades: Dict[str, Dict[str, Decimal]] = {}
         # Per client order id: the stream order update applied last, while it waits for the order's fills.
         self._order_update_turns: Dict[str, asyncio.Future] = {}
+        # Orders recorded in full from a terminal orderUpdate (see _record_outstanding_fill). Set before
+        # super().__init__, which creates the order tracker that reads it.
+        self._synthesized_fill_order_ids: set = set()
         super().__init__(balance_asset_limit, rate_limits_share_pct)
         self._key_pool = WazirxApiKeyPool(
             auths=[self._auth] + [self._create_auth(key, secret) for key, secret in self._api_credentials[1:]],
@@ -679,7 +702,9 @@ class WazirxExchange(ExchangePyBase):
     def _process_stream_order_update(self, order: InFlightOrder, data: Dict[str, Any]):
         """
         Applies an order update to a tracked order. One that shows fills the order doesn't have yet is applied after
-        they are read over REST, and so are the order's updates after it, in the order the stream sent them.
+        they are read over REST, and so are the order's updates after it, in the order the stream sent them. If the
+        order is finished and REST still doesn't list them all, the rest is recorded from the update itself
+        (_record_outstanding_fill).
         """
         filled = self._stream_amount(data.get("z"))
         client_order_id = order.client_order_id
@@ -701,14 +726,17 @@ class WazirxExchange(ExchangePyBase):
         if previous is None and read is None:
             self._order_tracker.process_order_update(update)
             return
-        turn = safe_ensure_future(self._apply_order_update_after([previous, read], update))
+        turn = safe_ensure_future(self._apply_order_update_after([previous, read], update, order, data))
         self._order_update_turns[client_order_id] = turn
         turn.add_done_callback(lambda done, key=client_order_id: self._end_order_update_turn(key, done))
 
-    async def _apply_order_update_after(self, waits: List[Optional[asyncio.Future]], update: OrderUpdate):
+    async def _apply_order_update_after(self, waits: List[Optional[asyncio.Future]], update: OrderUpdate,
+                                        order: InFlightOrder, data: Dict[str, Any]):
         for waited in waits:
             if waited is not None:
                 await asyncio.wait([waited])
+        if update.new_state in (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED):
+            self._record_outstanding_fill(order, data, update.exchange_order_id)
         self._order_tracker.process_order_update(update)
 
     def _end_order_update_turn(self, client_order_id: str, turn: asyncio.Future):
@@ -736,9 +764,11 @@ class WazirxExchange(ExchangePyBase):
         - It stops as soon as the fills add up, also when messages came during the read: the answer may already list
           their fills, and another read would only wait for the rate limit (2 myTrades reads per 1.5 s).
         - Short of a fill, it reads again at once when the stream told of a fill during the read. Otherwise it waits
-          FILL_READ_RETRY_DELAY seconds first, FILL_READ_ATTEMPTS - 1 times at most; the regular REST check reads any
-          fill still missing. Reads again for news don't use up those waits: that would leave a lagging trade history
-          (live, myTrades can list a fill a second or more after the stream) only the time of the reads themselves.
+          FILL_READ_RETRY_DELAY seconds first, FILL_READ_ATTEMPTS - 1 times at most. The regular REST check reads any
+          fill still missing, but not once the order is finished: then the order update gives it
+          (_record_outstanding_fill). Reads again for news don't use up those waits: that would leave a lagging trade
+          history (live, myTrades can list a fill a second or more after the stream) only the time of the reads
+          themselves.
         """
         client_order_id = order.client_order_id
         waits = 0
@@ -757,8 +787,7 @@ class WazirxExchange(ExchangePyBase):
                 await self._sleep(self.FILL_READ_RETRY_DELAY)
             self.logger().warning(
                 f"WazirX's trade history doesn't list every fill of order {client_order_id} yet (filled "
-                f"{order.executed_amount_base} of {self._stream_filled_amount(client_order_id)}, says the stream); "
-                f"the next REST check reads the rest.")
+                f"{order.executed_amount_base} of {self._stream_filled_amount(client_order_id)}, says the stream).")
         finally:
             self._fill_reads.pop(client_order_id, None)
             self._fill_reads_again.discard(client_order_id)
@@ -878,6 +907,82 @@ class WazirxExchange(ExchangePyBase):
         if not amount.is_finite() or not amount:
             return amount
         return Decimal(format(amount.quantize(Decimal(1).scaleb(amount.adjusted() - 14)).normalize(), "f"))
+
+    def _create_order_tracker(self) -> ClientOrderTracker:
+        return WazirxOrderTracker(connector=self, synthesized_fill_order_ids=self._synthesized_fill_order_ids)
+
+    def _record_outstanding_fill(self, tracked_order: InFlightOrder, data: Dict[str, Any],
+                                 exchange_order_id: str) -> None:
+        """
+        Synthesize the not-yet-recorded portion of a terminal ``orderUpdate``.
+
+        ``z`` is the cumulative executed base quantity on the frame. If it exceeds
+        what the tracker has applied, WazirX's trade history doesn't list every fill
+        yet although it was read for them (``_read_fills``) — and once the terminal
+        state is processed the completion event is already emitted, so waiting longer
+        is too late: a cancelled order's fills are never read again, and a filled
+        order is forgotten before the next REST check. ``z`` on a terminal frame is the
+        order's final executed amount, so this completes the order: its id goes into
+        ``_synthesized_fill_order_ids``, and ``WazirxOrderTracker`` drops its real
+        trades (REST, keyed on the venue's trade id) from then on instead of counting
+        the same execution a second time.
+        """
+        filled_total = self._stream_amount(data.get("z"))
+        delta = filled_total - tracked_order.executed_amount_base
+        if delta <= Decimal("0"):
+            return  # REST listed every fill — nothing outstanding
+
+        avg_price = self._terminal_average_price(tracked_order, data)
+        fee_pct = self.estimate_fee_pct(tracked_order.order_type is OrderType.LIMIT_MAKER)
+        fee = TradeFeeBase.new_spot_fee(
+            fee_schema=self.trade_fee_schema(),
+            trade_type=tracked_order.trade_type,
+            percent=fee_pct,
+            percent_token=tracked_order.quote_asset,
+        )
+        self.logger().warning(
+            f"WazirX says order {tracked_order.client_order_id} ended with {filled_total} filled, but its trade "
+            f"history lists only {tracked_order.executed_amount_base}; recording the other {delta} from the order "
+            f"update, at its average price and with an estimated fee."
+        )
+        self._order_tracker.process_trade_update(TradeUpdate(
+            trade_id=f"{exchange_order_id}-{data.get('z')}",
+            client_order_id=tracked_order.client_order_id,
+            exchange_order_id=exchange_order_id or str(tracked_order.exchange_order_id),
+            trading_pair=tracked_order.trading_pair,
+            fee=fee,
+            fill_base_amount=delta,
+            fill_quote_amount=delta * avg_price,
+            fill_price=avg_price,
+            fill_timestamp=exchange_time_seconds(data.get("O") or data.get("E")) or self.current_timestamp,
+        ))
+        # Forget orders the tracker no longer holds: no trade can reach them any more.
+        self._synthesized_fill_order_ids.intersection_update(self._order_tracker.all_fillable_orders)
+        self._synthesized_fill_order_ids.add(tracked_order.client_order_id)
+
+    def _terminal_average_price(self, tracked_order: InFlightOrder, data: Dict[str, Any]) -> Decimal:
+        """
+        The average fill price on an ``orderUpdate``: its ``v`` field. ``p`` is the order's
+        limit price, which overstates a crossing buy (and understates a crossing sell) by how
+        far it crossed the book. ``v`` is taken only where a real average can lie: at or better
+        than the limit, and within a factor of two of it. Anything else means ``v`` isn't the
+        average price the docs describe, so the limit is recorded instead, with a warning.
+        """
+        limit = self._decimal(data.get("p"))
+        if limit <= Decimal("0"):
+            limit = tracked_order.price
+        average = self._decimal(data.get("v"))
+        if tracked_order.trade_type is TradeType.BUY:
+            plausible = limit / 2 < average <= limit
+        else:
+            plausible = limit <= average < limit * 2
+        if plausible:
+            return average
+        self.logger().warning(
+            f"WazirX orderUpdate for {tracked_order.client_order_id} gives average price v={data.get('v')!r}, "
+            f"which a {tracked_order.trade_type.name} limited at {limit} can't fill at; recording the fill at "
+            f"the limit price instead.")
+        return limit
 
     # ------------------------------------------------------------------------------------- REST
 

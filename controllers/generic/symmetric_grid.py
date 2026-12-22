@@ -1,14 +1,14 @@
 from decimal import Decimal
 from typing import List, Optional
 
-from pydantic import Field, field_validator
+from pydantic import Field, ValidationError, field_validator
 
 from hummingbot.core.data_type.common import MarketDict, OrderType, PositionMode, PriceType
 from hummingbot.strategy_v2.controllers.controller_base import ControllerBase, ControllerConfigBase
 from hummingbot.strategy_v2.executors.data_types import ConnectorPair
 from hummingbot.strategy_v2.executors.symmetric_grid_executor.data_types import SymmetricGridExecutorConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
-from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, ExecutorAction
+from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, ExecutorAction, StopExecutorAction
 from hummingbot.strategy_v2.models.executors import CloseType
 from hummingbot.strategy_v2.models.executors_info import ExecutorInfo
 
@@ -24,6 +24,13 @@ class SymmetricGridConfig(ControllerConfigBase):
     On perpetual connectors the grid needs one-way position mode. position_mode only accepts
     ONEWAY; the strategy (v2_with_controllers) sets it and leverage on the connector at start, and
     the executor stops as FAILED if the connector still isn't in one-way mode a minute later.
+
+    Fields marked is_updatable can be edited while the grid runs:
+      - stop_loss, time_limit and price_refresh_tolerance apply to the running executor, which keeps
+        its orders and PnL.
+      - spreads, amounts_quote and reference_price replace it: its orders are cancelled and a new
+        executor starts. The new one starts from zero, so it doesn't know the old one's PnL, or which
+        levels were waiting to sell what they had bought.
 
     Example with USDT-INR on CoinDCX:
         fair_price = mid_price (or set reference_price)
@@ -137,12 +144,16 @@ class SymmetricGrid(ControllerBase):
     enough balance, failure): then it stays stopped until it is restarted.
     """
     HALT_CLOSE_TYPES = {CloseType.STOP_LOSS, CloseType.TIME_LIMIT, CloseType.INSUFFICIENT_BALANCE, CloseType.FAILED}
+    # Executor config fields that follow the controller config while the grid runs (see SymmetricGridConfig)
+    REBUILD_FIELDS = ("spread_percentages", "order_amounts_quote", "fair_price")
+    IN_PLACE_FIELDS = ("stop_loss", "time_limit", "price_refresh_tolerance")
 
     def __init__(self, config: SymmetricGridConfig, *args, **kwargs):
         super().__init__(config, *args, **kwargs)
         self.config = config
         self._resumed_at: float = 0
         self._halt_logged_for: Optional[str] = None
+        self._config_error_logged: Optional[str] = None
         self.initialize_rate_sources()
 
     def start(self):
@@ -166,23 +177,10 @@ class SymmetricGrid(ControllerBase):
                    if e.close_type in self.HALT_CLOSE_TYPES and (e.close_timestamp or 0) >= self._resumed_at]
         return max(stopped, key=lambda e: e.close_timestamp or 0, default=None)
 
-    def determine_executor_actions(self) -> List[ExecutorAction]:
-        if len(self.active_executors()) > 0:
-            return []
-
-        stopped = self.protective_stop()
-        if stopped is not None:
-            if stopped.id != self._halt_logged_for:
-                self.logger().warning(
-                    f"Executor {stopped.id} stopped with {stopped.close_type.name}; not starting a new one. "
-                    f"Restart the controller (manual_kill_switch true, then false) to trade again."
-                )
-                self._halt_logged_for = stopped.id
-            return []
-
-        return [CreateExecutorAction(
-            controller_id=self.config.id,
-            executor_config=SymmetricGridExecutorConfig(
+    def build_executor_config(self) -> Optional[SymmetricGridExecutorConfig]:
+        """The executor config for the current controller config, or None (logged once) if it isn't valid."""
+        try:
+            executor_config = SymmetricGridExecutorConfig(
                 timestamp=self.market_data_provider.time(),
                 connector_name=self.config.connector_name,
                 trading_pair=self.config.trading_pair,
@@ -199,7 +197,54 @@ class SymmetricGrid(ControllerBase):
                 max_orders_per_batch=self.config.max_orders_per_batch,
                 safe_extra_spread=self.config.safe_extra_spread,
             )
-        )]
+        except ValidationError as e:
+            error = "; ".join(detail["msg"] for detail in e.errors())
+            if error != self._config_error_logged:
+                self.logger().error(f"Controller {self.config.id}: the config can't be used until it is fixed: {error}")
+                self._config_error_logged = error
+            return None
+        self._config_error_logged = None
+        return executor_config
+
+    def apply_config_changes(self, executor: ExecutorInfo) -> List[ExecutorAction]:
+        """Bring a running executor in line with the controller config. See SymmetricGridConfig."""
+        wanted = self.build_executor_config()
+        if wanted is None:
+            return []  # e.g. saved with spreads and amounts of different lengths: keep the grid that runs
+        running = executor.config
+        changed = [field for field in self.REBUILD_FIELDS if getattr(running, field) != getattr(wanted, field)]
+        if changed:
+            self.logger().info(f"Config changed ({', '.join(changed)}): replacing executor {executor.id}.")
+            return [StopExecutorAction(controller_id=self.config.id, executor_id=executor.id)]
+        for field in self.IN_PLACE_FIELDS:
+            old, new = getattr(running, field), getattr(wanted, field)
+            if old != new:
+                # ExecutorInfo holds the executor's own config object, so the executor sees this on its next tick.
+                setattr(running, field, new)
+                self.logger().info(f"Config changed: {field} {old} -> {new} on running executor {executor.id}.")
+        return []
+
+    def determine_executor_actions(self) -> List[ExecutorAction]:
+        active = self.active_executors()
+        if len(active) > 0:
+            # One that is already shutting down keeps its close type: a stop-loss must not turn into an early stop.
+            return [action for executor in active if executor.status == RunnableStatus.RUNNING
+                    for action in self.apply_config_changes(executor)]
+
+        stopped = self.protective_stop()
+        if stopped is not None:
+            if stopped.id != self._halt_logged_for:
+                self.logger().warning(
+                    f"Executor {stopped.id} stopped with {stopped.close_type.name}; not starting a new one. "
+                    f"Restart the controller (manual_kill_switch true, then false) to trade again."
+                )
+                self._halt_logged_for = stopped.id
+            return []
+
+        executor_config = self.build_executor_config()
+        if executor_config is None:
+            return []
+        return [CreateExecutorAction(controller_id=self.config.id, executor_config=executor_config)]
 
     async def update_processed_data(self):
         pass

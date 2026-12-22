@@ -77,12 +77,17 @@ class SymmetricGridLevel(BaseModel):
 
     Each level is defined by a spread percentage from the fair price and an order amount.
     Once a level fills it alternates sides: after its buy fills it waits for its sell to fill
-    before buying again (and vice versa), so it never holds more than one order's inventory.
+    before buying again (and vice versa), which caps the inventory it builds up at about one order.
 
     pending_side tracks which side to place next:
       - "both" → place both buy and sell (initial state, if sufficient balance on both sides)
       - "buy"  → place a buy order (after a sell fills)
       - "sell" → place a sell order (after a buy fills)
+
+    carry_base is what the level has traded outside that alternation and not yet made up for: base
+    bought (+) or sold (-) by orders that were cancelled part-way, or that filled after their cancel
+    was confirmed. The next buy is that much smaller and the next sell that much bigger. buy_carry
+    and sell_carry are the part of it the live orders account for once they fill.
     """
     id: str
     spread_pct: Decimal
@@ -90,6 +95,9 @@ class SymmetricGridLevel(BaseModel):
     buy_order: Optional[TrackedOrder] = None
     sell_order: Optional[TrackedOrder] = None
     pending_side: Literal["buy", "sell", "both"] = "both"
+    carry_base: Decimal = Decimal("0")
+    buy_carry: Decimal = Decimal("0")
+    sell_carry: Decimal = Decimal("0")
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     @property
@@ -120,11 +128,14 @@ class SymmetricGridLevel(BaseModel):
 
     def reset_buy_order(self):
         self.buy_order = None
+        self.buy_carry = Decimal("0")
 
     def reset_sell_order(self):
         self.sell_order = None
+        self.sell_carry = Decimal("0")
 
     def reset_level(self):
-        self.buy_order = None
-        self.sell_order = None
+        self.reset_buy_order()
+        self.reset_sell_order()
         self.pending_side = "both"
+        self.carry_base = Decimal("0")

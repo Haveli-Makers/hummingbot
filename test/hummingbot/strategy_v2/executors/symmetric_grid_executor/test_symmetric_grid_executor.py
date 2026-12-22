@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 from controllers.generic.symmetric_grid import SymmetricGrid, SymmetricGridConfig
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.trading_rule import TradingRule
-from hummingbot.core.data_type.common import OrderType, PositionMode, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionMode, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
 from hummingbot.core.event.events import MarketOrderFailureEvent, OrderCancelledEvent, OrderFilledEvent
@@ -18,7 +18,7 @@ from hummingbot.strategy_v2.executors.symmetric_grid_executor.data_types import 
 )
 from hummingbot.strategy_v2.executors.symmetric_grid_executor.symmetric_grid_executor import SymmetricGridExecutor
 from hummingbot.strategy_v2.models.base import RunnableStatus
-from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction
+from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 
 
@@ -835,6 +835,9 @@ class TestSymmetricGridReviewFixes(IsolatedAsyncioWrapperTestCase):
     """Regression tests for PnL, refresh, fill handling, sizing and perpetual behaviour."""
 
     RULE = TradingRule(trading_pair="ETH-USDT", min_notional_size=Decimal("1"))
+    MIN_100_RULE = TradingRule(trading_pair="ETH-USDT", min_notional_size=Decimal("100"),
+                               min_order_size=Decimal("0.01"), min_base_amount_increment=Decimal("0.01"))
+    NAN = Decimal("NaN")
 
     def setUp(self) -> None:
         super().setUp()
@@ -886,6 +889,17 @@ class TestSymmetricGridReviewFixes(IsolatedAsyncioWrapperTestCase):
         executor._last_refresh_timestamp = 0
         with patch.object(SymmetricGridExecutor, "get_fair_price", return_value=Decimal(new_price)):
             executor.refresh_orders_on_price_change()
+
+    def _fill(self, tracked, share=Decimal("1")):
+        """Fill this share of the order the executor just placed."""
+        side, call = ((TradeType.BUY, self.strategy.buy) if tracked.order_id.startswith("OID-BUY")
+                      else (TradeType.SELL, self.strategy.sell))
+        amount, price = call.call_args[0][2], call.call_args[0][4]
+        tracked.order = self._order(tracked.order_id, side, price, amount, filled_base=amount * share,
+                                    state=OrderState.FILLED if share == 1 else OrderState.PARTIALLY_FILLED)
+
+    def _fail(self, executor, order_id):
+        executor.process_order_failed_event(None, MagicMock(), MarketOrderFailureEvent(self.now, order_id, OrderType.LIMIT))
 
     def _cancel(self, executor, order_id):
         executor.process_order_canceled_event(None, MagicMock(), OrderCancelledEvent(self.now, order_id))
@@ -1208,6 +1222,149 @@ class TestSymmetricGridReviewFixes(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(CloseType.INSUFFICIENT_BALANCE, executor.close_type)
         self.assertFalse(executor.is_active)
 
+    # an empty order book gives NaN prices, which raise when compared: wait instead
+    def test_places_nothing_until_there_is_a_price(self):
+        self.connector.get_price_by_type.return_value = self.NAN  # no fair price yet
+        executor = self._executor()
+        executor.manage_orders()
+        self.assertIsNone(executor.grid_levels[0].buy_order)
+
+        executor.fair_price = Decimal("100")  # a fair price, but the book has emptied since
+        self.price_mock.return_value = self.NAN
+        executor.manage_orders()
+        self.assertIsNone(executor.grid_levels[0].buy_order)
+        self.assertIsNone(executor.grid_levels[0].sell_order)
+
+        # one side only: the other side still trades
+        self.price_mock.side_effect = lambda _, __, kind: self.NAN if kind == PriceType.BestAsk else Decimal("100")
+        executor.manage_orders()
+        self.assertIsNotNone(executor.grid_levels[0].buy_order)
+        self.assertIsNone(executor.grid_levels[0].sell_order)
+
+    async def test_barriers_still_work_without_a_price(self):
+        held = {"trade_type": "BUY", "executed_amount_base": "5", "executed_amount_quote": "500",
+                "cumulative_fee_paid_quote": "0"}
+        executor = self._executor(stop_loss=Decimal("0.05"), time_limit=60)
+        executor._filled_orders = [held]
+        executor.update_metrics()
+        self.price_mock.return_value = self.NAN
+        await executor.control_task()
+        self.assertEqual(Decimal("100"), executor.mid_price)  # the last good price
+        self.assertEqual(RunnableStatus.RUNNING, executor.status)
+
+        self.now += 60
+        await executor.control_task()
+        self.assertEqual(CloseType.TIME_LIMIT, executor.close_type)
+
+        executor.unrealized_pnl_quote = self.NAN  # inventory, and never a price
+        self.assertFalse(executor.stop_loss_condition())
+
+    async def test_balance_is_checked_once_there_is_a_price(self):
+        short = MagicMock(amount=Decimal("0"))
+        self.price_mock.return_value = self.NAN
+        with patch.object(SymmetricGridExecutor, "adjust_order_candidates", return_value=[short]):
+            executor = self._executor()
+            await executor.on_start()
+            await executor.control_task()
+            self.assertEqual(RunnableStatus.RUNNING, executor.status)
+            self.strategy.buy.assert_not_called()
+
+            self.price_mock.return_value = Decimal("100")
+            await executor.control_task()
+        self.assertEqual(RunnableStatus.TERMINATED, executor.status)
+        self.assertEqual(CloseType.INSUFFICIENT_BALANCE, executor.close_type)
+        self.strategy.buy.assert_not_called()
+
+    # an order that is skipped doesn't use up the batch or start the order_frequency wait
+    def test_skipped_orders_do_not_count_as_placed(self):
+        self.price_mock.return_value = Decimal("98")  # through L0's 99 buy, not through L1's 95
+        executor = self._executor(fair_price=Decimal("100"), max_orders_per_batch=1, order_frequency=60,
+                                  spread_percentages=[Decimal("0.01"), Decimal("0.05")],
+                                  order_amounts_quote=[Decimal("500"), Decimal("500")])
+        for level in executor.grid_levels:
+            level.pending_side = "buy"
+        executor.manage_orders()
+        self.assertIsNone(executor.grid_levels[0].buy_order)
+        self.assertIsNotNone(executor.grid_levels[1].buy_order)
+
+        only_skips = self._executor(fair_price=Decimal("100"), order_frequency=60)
+        only_skips.grid_levels[0].pending_side = "buy"
+        only_skips.manage_orders()
+        self.assertEqual(0, only_skips.max_order_creation_timestamp)
+
+    # what a level traded before a cancel is made up for by its next orders
+    def test_partly_filled_buy_is_completed_not_repeated(self):
+        for end in (self._cancel, self._fail):
+            executor = self._executor(spread_percentages=[Decimal("0.0001")])
+            level = executor.grid_levels[0]
+            level.pending_side = "buy"
+            full = executor.config.order_amounts_quote[0] / level.get_buy_price(executor.fair_price)
+            for _ in range(3):  # each buy fills 60% and is then cancelled
+                executor.manage_orders()
+                self._fill(level.buy_order, Decimal("0.6"))
+                end(executor, level.buy_order.order_id)
+            self.assertAlmostEqual(full * (1 - Decimal("0.4") ** 3), level.carry_base)
+            self.assertEqual("buy", level.pending_side)
+
+            executor.manage_orders()
+            self._fill(level.buy_order)
+            executor.process_filled_orders()
+            executor.update_realized_pnl_metrics()
+            self.assertAlmostEqual(full, executor.net_inventory_base)
+            self.assertAlmostEqual(Decimal("0"), level.carry_base)
+            self.assertEqual("sell", level.pending_side)
+
+    def test_rest_of_a_buy_below_the_minimum_is_raised_to_it_and_sold_again(self):
+        executor = self._executor(order_amounts_quote=[Decimal("110")], spread_percentages=[Decimal("0.0001")])
+        executor.trading_rules = self.MIN_100_RULE
+        level = executor.grid_levels[0]
+        level.pending_side = "buy"
+        executor.manage_orders()
+        self._fill(level.buy_order, Decimal("0.5"))
+        self._cancel(executor, level.buy_order.order_id)
+        bought = level.carry_base
+
+        executor.manage_orders()  # about 55 is left to buy, but the exchange takes no less than 100
+        amount = self.strategy.buy.call_args[0][2]
+        self.assertEqual(Decimal("1.02"), amount)
+        self._fill(level.buy_order)
+        executor.process_filled_orders()
+        executor.manage_orders()
+        self.assertAlmostEqual(bought + amount, self.strategy.sell.call_args[0][2], places=3)  # all of it
+
+    def test_rest_of_a_sell_below_the_minimum_moves_on_to_the_buy(self):
+        executor = self._executor(spread_percentages=[Decimal("0.0001")])
+        executor.trading_rules = self.MIN_100_RULE
+        level = executor.grid_levels[0]
+        level.pending_side = "sell"
+        executor.manage_orders()
+        self._fill(level.sell_order, Decimal("0.9"))
+        self._cancel(executor, level.sell_order.order_id)
+
+        executor.manage_orders()  # 50 is left to sell: too small, so it is kept
+        self.assertIsNone(level.sell_order)
+        self.assertEqual("buy", level.pending_side)
+        self.assertAlmostEqual(Decimal("0.5"), level.carry_base, places=3)
+        executor.manage_orders()
+        self.assertAlmostEqual(Decimal("4.5"), self.strategy.buy.call_args[0][2], places=2)
+
+    def test_fill_after_the_cancel_counts_towards_the_level(self):
+        executor = self._executor(spread_percentages=[Decimal("0.0001")])
+        level = executor.grid_levels[0]
+        level.pending_side = "buy"
+        executor.manage_orders()
+        buy_id, amount = level.buy_order.order_id, self.strategy.buy.call_args[0][2]
+        self._cancel(executor, buy_id)
+        executor.process_order_filled_event(None, MagicMock(), OrderFilledEvent(
+            self.now, buy_id, "ETH-USDT", TradeType.BUY, OrderType.LIMIT, Decimal("99.99"), amount,
+            AddedToCostTradeFee()))
+        self.assertEqual(amount, level.carry_base)
+
+        executor.manage_orders()  # nothing is left to buy
+        self.assertIsNone(level.buy_order)
+        self.assertEqual("sell", level.pending_side)
+        self.assertAlmostEqual(Decimal("0"), level.carry_base)
+
 
 class TestSymmetricGridController(IsolatedAsyncioWrapperTestCase):
     """Controller defaults, halting after a protective stop, config validation and status text."""
@@ -1273,6 +1430,61 @@ class TestSymmetricGridController(IsolatedAsyncioWrapperTestCase):
         with self.assertRaises(ValueError):
             SymmetricGridConfig(id="c", position_mode=PositionMode.HEDGE)
         self.assertEqual(PositionMode.ONEWAY, SymmetricGridConfig(id="c", position_mode="ONEWAY").position_mode)
+
+    def _running(self, status=RunnableStatus.RUNNING):
+        """The info of a real executor, made from the controller's own create action."""
+        strategy = MagicMock(spec=ScriptStrategyBase, current_timestamp=1_000_000)
+        connector = MagicMock(spec=ExchangePyBase)
+        connector.get_price_by_type.return_value = Decimal("100")
+        strategy.connectors = {"coindcx": connector}
+        with patch.object(SymmetricGridExecutor, "get_trading_rules"):
+            executor = SymmetricGridExecutor(strategy, self.controller.determine_executor_actions()[0].executor_config)
+        executor._status = status
+        self.controller.executors_info = [executor.executor_info]
+        return executor
+
+    # risk settings reach the running executor, which keeps its PnL
+    def test_risk_settings_change_on_the_running_executor(self):
+        executor = self._running()
+        self.controller.update_config(SymmetricGridConfig(
+            id="c1", stop_loss=Decimal("0.03"), time_limit=600, price_refresh_tolerance=Decimal("0.002")))
+        self.assertEqual([], self.controller.determine_executor_actions())
+        self.assertEqual(Decimal("0.03"), executor.config.stop_loss)
+        self.assertEqual(1_000_600, executor.end_time)
+        self.assertEqual(Decimal("0.002"), executor.config.price_refresh_tolerance)
+
+    # prices and sizes need new orders, so the executor is replaced
+    def test_price_and_size_changes_replace_the_executor(self):
+        for change in (dict(reference_price=Decimal("90")), dict(amounts_quote=[1, 2, 3, 4]), dict(spreads=[.02, .03, .04, .05])):
+            self.controller.executors_info = []
+            executor = self._running()
+            self.assertEqual([], self.controller.determine_executor_actions())  # nothing changed yet
+            self.controller.update_config(SymmetricGridConfig(id="c1", **change))
+            actions = self.controller.determine_executor_actions()
+            self.assertEqual([StopExecutorAction(controller_id="c1", executor_id=executor.config.id)], actions, change)
+
+            executor._status = RunnableStatus.SHUTTING_DOWN  # not stopped twice: that would replace its close type
+            self.controller.executors_info = [executor.executor_info]
+            self.assertEqual([], self.controller.determine_executor_actions())
+
+            self.controller.executors_info = [self._stopped(CloseType.EARLY_STOP)]
+            new_config = self.controller.determine_executor_actions()[0].executor_config
+            self.assertEqual(self.controller.config.spreads, new_config.spread_percentages)
+            self.assertEqual(self.controller.config.amounts_quote, new_config.order_amounts_quote)
+            self.assertEqual(self.controller.config.reference_price, new_config.fair_price)
+
+    # a half-edited file must not take a running grid down
+    def test_invalid_change_keeps_the_running_executor(self):
+        self._running()
+        self.controller.update_config(SymmetricGridConfig(id="c1", spreads=[Decimal("0.02")]))  # still 4 amounts
+        logger = MagicMock()
+        with patch.object(SymmetricGrid, "logger", return_value=logger):
+            for _ in range(3):
+                self.assertEqual([], self.controller.determine_executor_actions())
+            self.controller.executors_info = []
+            self.assertEqual([], self.controller.determine_executor_actions())  # nothing to start from it either
+        logger.error.assert_called_once()
+        self.assertIn("same length", logger.error.call_args[0][0])
 
     # after the kill switch, status says the controller is stopped
     def test_status_says_stopped_after_the_kill_switch(self):

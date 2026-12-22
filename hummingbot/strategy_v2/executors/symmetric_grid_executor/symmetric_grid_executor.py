@@ -1,7 +1,7 @@
 import asyncio
 import logging
-from decimal import Decimal
-from typing import Dict, List, Optional, Union
+from decimal import ROUND_CEILING, Decimal
+from typing import Dict, List, Optional, Tuple, Union
 
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.core.data_type.common import PositionAction, PositionMode, PriceType, TradeType
@@ -82,9 +82,9 @@ class SymmetricGridExecutor(ExecutorBase):
         self._level_failure_cooldown = 60
         self._level_insufficient_funds: Dict[str, float] = {}
         self._sell_base_pending: Dict[str, Decimal] = {}
-        # Orders whose cancel was confirmed, by confirmation time. CoinDCX has confirmed cancels for
-        # orders that went on to fill, so fills for these ids are still counted for a while.
-        self._cancel_watch: Dict[str, float] = {}
+        # Orders whose cancel was confirmed: when, and the level they were for. CoinDCX has confirmed
+        # cancels for orders that went on to fill, so fills for these ids are still counted for a while.
+        self._cancel_watch: Dict[str, Tuple[float, SymmetricGridLevel]] = {}
         self._cancel_watch_seconds: float = 60.0
         # A fill at a level leaves slightly less base than its full sell needs (fee taken in base,
         # amount rounded down to the step); sell what there is when it is at least this share.
@@ -93,6 +93,8 @@ class SymmetricGridExecutor(ExecutorBase):
         # How long a perpetual connector may stay out of one-way mode before the executor stops (see _position_mode_ok)
         self._position_mode_grace_seconds: float = 60.0
         self._position_mode_wrong_since: Optional[float] = None
+        self._last_no_price_warning_ts: float = 0
+        self._balance_check_pending: bool = False  # no price at start: check the balance once there is one
         self._sell_skip_logged: set = set()  # level ids whose "Skipping sell" was already logged
 
         self.total_buy_quote = Decimal("0")
@@ -140,8 +142,8 @@ class SymmetricGridExecutor(ExecutorBase):
         return fetcher(self)
 
     @staticmethod
-    def _is_valid_fair_price(price: Decimal) -> bool:
-        """Return True when a fair price can safely be used to calculate grid levels."""
+    def _is_valid_price(price: Decimal) -> bool:
+        """Return True for a usable price. An empty order book gives NaN."""
         return price is not None and price.is_finite() and price > Decimal("0")
 
     @property
@@ -170,6 +172,10 @@ class SymmetricGridExecutor(ExecutorBase):
     async def validate_sufficient_balance(self):
         """Validate that there is enough balance to place orders on both sides (buy and sell)."""
         mid_price = self.get_price(self.config.connector_name, self.config.trading_pair, PriceType.MidPrice)
+        # Without a price (the order book is empty) any balance would pass, so check on a later tick instead.
+        self._balance_check_pending = not self._is_valid_price(mid_price)
+        if self._balance_check_pending:
+            return
 
         total_amount_quote = sum(self.config.order_amounts_quote)
         total_amount_base = total_amount_quote / mid_price
@@ -250,6 +256,10 @@ class SymmetricGridExecutor(ExecutorBase):
                 self.cancel_all_orders()
                 self._status = RunnableStatus.SHUTTING_DOWN
                 return
+            if self._balance_check_pending:
+                await self.validate_sufficient_balance()
+                if self._balance_check_pending or self.status != RunnableStatus.RUNNING:
+                    return
             if self.config.fair_price is None:
                 self.refresh_orders_on_price_change()
             self._advance_refresh()
@@ -273,7 +283,7 @@ class SymmetricGridExecutor(ExecutorBase):
         """Check if the net PnL has breached the stop loss threshold."""
         if self.config.stop_loss:
             net_pnl_pct = self.get_net_pnl_pct()
-            return net_pnl_pct <= -self.config.stop_loss
+            return net_pnl_pct.is_finite() and net_pnl_pct <= -self.config.stop_loss
         return False
 
     # ─── Filled Order Processing ─────────────────────────────────────────
@@ -292,10 +302,12 @@ class SymmetricGridExecutor(ExecutorBase):
                 continue
             if buy_filled:
                 self._record_fill(level, level.buy_order)
+                level.carry_base -= level.buy_carry
                 level.reset_buy_order()
                 self._clear_insufficient_funds("_sell")
             if sell_filled:
                 self._record_fill(level, level.sell_order)
+                level.carry_base -= level.sell_carry
                 level.reset_sell_order()
                 self._clear_insufficient_funds("_buy")
             if buy_filled and sell_filled:
@@ -322,6 +334,16 @@ class SymmetricGridExecutor(ExecutorBase):
             f"[#{self._seq()}] {order.trade_type.name} {note} | {level.id} @ {tracked.average_executed_price} | "
             f"qty={order_json['executed_amount_base']}"
         )
+
+    def _record_partial_fill(self, level: SymmetricGridLevel, tracked: TrackedOrder, note: str):
+        """Record what an order traded before it ended unfilled, and carry it into the level's next orders."""
+        if tracked.order is not None and tracked.executed_amount_base > Decimal("0"):
+            self._record_fill(level, tracked, note=note)
+            self._add_carry(level, tracked.order.trade_type, tracked.executed_amount_base)
+
+    @staticmethod
+    def _add_carry(level: SymmetricGridLevel, side: TradeType, amount_base: Decimal):
+        level.carry_base += amount_base if side == TradeType.BUY else -amount_base
 
     def _clear_insufficient_funds(self, side_suffix: str):
         """A fill frees up the asset the other side needs, so let those levels retry at once."""
@@ -362,13 +384,13 @@ class SymmetricGridExecutor(ExecutorBase):
             return
 
         new_fair_price = self.get_fair_price()
-        if not self._is_valid_fair_price(new_fair_price):
+        if not self._is_valid_price(new_fair_price):
             self.logger().warning(
                 f"[#{self._seq()}] Ignoring invalid fair price during refresh: {new_fair_price}"
             )
             return
 
-        if not self._is_valid_fair_price(self.fair_price):
+        if not self._is_valid_price(self.fair_price):
             self.fair_price = new_fair_price
             return
 
@@ -492,15 +514,14 @@ class SymmetricGridExecutor(ExecutorBase):
                 and not self._is_level_on_cooldown(f"{level.id}_sell")
             )
 
-            if should_place_buy:
-                self._place_buy_order(level)
+            # A skipped order must not use up the batch or start the order_frequency wait
+            if should_place_buy and self._place_buy_order(level):
                 orders_placed += 1
 
             if orders_placed >= max_batch:
                 break
 
-            if should_place_sell:
-                self._place_sell_order(level)
+            if should_place_sell and self._place_sell_order(level):
                 orders_placed += 1
 
         if orders_placed > 0:
@@ -560,20 +581,79 @@ class SymmetricGridExecutor(ExecutorBase):
             self._last_position_mode_warning_ts = now
         return False
 
+    def _get_best_price(self, price_type: PriceType) -> Optional[Decimal]:
+        """
+        The best bid or ask to price an order against, or None while there isn't one or there is no
+        fair price yet. An empty order book gives NaN, which can't be compared with a price.
+        """
+        best_price = self.get_price(self.config.connector_name, self.config.trading_pair, price_type)
+        if self._is_valid_price(self.fair_price) and self._is_valid_price(best_price):
+            return best_price
+        now = self._strategy.current_timestamp
+        if now - self._last_no_price_warning_ts >= self._price_log_interval:
+            self.logger().warning(
+                f"[#{self._seq()}] No price for {self.config.trading_pair} (fair={self.fair_price}, "
+                f"{price_type.name}={best_price}). Not placing orders until the order book has one."
+            )
+            self._last_no_price_warning_ts = now
+        return None
+
+    def _smallest_order_base(self, price: Decimal) -> Decimal:
+        """The smallest amount the exchange takes at this price, with 1% to spare for price rounding."""
+        min_notional = max(self.config.min_order_amount_quote, self.trading_rules.min_notional_size)
+        smallest = max(min_notional * Decimal("1.01") / price, self.trading_rules.min_order_size)
+        step = self.trading_rules.min_base_amount_increment
+        return (smallest / step).to_integral_value(rounding=ROUND_CEILING) * step if step > 0 else smallest
+
+    def _size_buy(self, level: SymmetricGridLevel, level_amount: Decimal, price: Decimal) -> Optional[Decimal]:
+        """
+        How much the level still has to buy: its own amount less its carry. A rest too small for the
+        exchange is raised to the smallest order; the next sell then sells the excess too.
+        Returns None when nothing is left to buy: the buy counts as done and the level moves on to its sell.
+        """
+        amount = level_amount - level.carry_base
+        if amount <= Decimal("0"):
+            level.carry_base -= level_amount
+            level.pending_side = "sell"
+            self.logger().info(f"[#{self._seq()}] {level.id} buy completed by earlier partial fills | next: sell")
+            return None
+        return max(amount, min(level_amount, self._smallest_order_base(price)))
+
+    def _size_sell(self, level: SymmetricGridLevel, level_amount: Decimal, price: Decimal) -> Optional[Decimal]:
+        """
+        How much the level still has to sell: its own amount plus its carry. A spot wallet may hold no
+        more than that, so a rest too small for the exchange is not raised: it stays in the carry.
+        Returns None in that case: the sell counts as done and the level moves on to its buy.
+        """
+        amount = level_amount + level.carry_base
+        if level.carry_base < Decimal("0") and amount < self._smallest_order_base(price):
+            level.carry_base += level_amount
+            level.pending_side = "buy"
+            self.logger().info(f"[#{self._seq()}] {level.id} sell completed by earlier partial fills | next: buy")
+            return None
+        return amount
+
     def _place_buy_order(self, level: SymmetricGridLevel) -> bool:
         """Place a buy order for the given level at fair_price * (1 - spread_pct). Returns True if placed."""
         if not self._position_mode_ok():
             return False
+        best_bid = self._get_best_price(PriceType.BestBid)
+        if best_bid is None:
+            return False
         buy_price = level.get_buy_price(self.fair_price)
-        amount_base = level.amount_quote / buy_price
+        level_amount = level.amount_quote / buy_price
 
-        best_bid = self.get_price(self.config.connector_name, self.config.trading_pair, PriceType.BestBid)
         if buy_price >= best_bid:
             if self.config.fair_price is not None:
                 # A fixed fair price that is already through the market: wait for the price to come
                 # back instead of chasing the best bid down.
                 return False
             buy_price = best_bid * (1 - self.config.safe_extra_spread)
+
+        amount_base = self._size_buy(level, level_amount, buy_price)
+        if amount_base is None:
+            return False
+        buy_carry = level_amount - amount_base
 
         min_notional = max(self.config.min_order_amount_quote, self.trading_rules.min_notional_size)
         notional = amount_base * buy_price
@@ -612,6 +692,7 @@ class SymmetricGridExecutor(ExecutorBase):
             position_action=PositionAction.OPEN if self.is_perpetual else PositionAction.NIL,
         )
         level.buy_order = TrackedOrder(order_id=order_id)
+        level.buy_carry = buy_carry
         self.logger().info(
             f"[#{self._seq()}] BUY {level.id} | price={order_candidate.price:.4f} | "
             f"qty={order_candidate.amount:.4f} | fair={self.fair_price:.4f} | spread={float(level.spread_pct) * 100:.2f}%"
@@ -626,8 +707,15 @@ class SymmetricGridExecutor(ExecutorBase):
         """Place a sell order for the given level at fair_price * (1 + spread_pct). Returns True if placed."""
         if not self._position_mode_ok():
             return False
+        best_ask = self._get_best_price(PriceType.BestAsk)
+        if best_ask is None:
+            return False
         sell_price = level.get_sell_price(self.fair_price)
-        amount_base = level.amount_quote / sell_price
+        level_amount = level.amount_quote / sell_price
+        amount_base = self._size_sell(level, level_amount, sell_price)
+        if amount_base is None:
+            return False
+        sell_carry = amount_base - level_amount
 
         # A perpetual sell opens a short against margin, which the budget check below covers.
         # Only a spot sell needs the base asset in the wallet.
@@ -649,7 +737,6 @@ class SymmetricGridExecutor(ExecutorBase):
                         self._sell_skip_logged.add(level.id)
                     return False
 
-        best_ask = self.get_price(self.config.connector_name, self.config.trading_pair, PriceType.BestAsk)
         if sell_price <= best_ask:
             if self.config.fair_price is not None:
                 # A fixed fair price that is already through the market: wait for the price to come
@@ -694,6 +781,7 @@ class SymmetricGridExecutor(ExecutorBase):
             position_action=PositionAction.OPEN if self.is_perpetual else PositionAction.NIL,
         )
         level.sell_order = TrackedOrder(order_id=order_id)
+        level.sell_carry = sell_carry
         self._sell_base_pending[order_id] = order_candidate.amount
         self._sell_skip_logged.discard(level.id)
         self.logger().info(
@@ -786,7 +874,9 @@ class SymmetricGridExecutor(ExecutorBase):
 
     def update_metrics(self):
         """Update mid price and all PnL/inventory metrics."""
-        self.mid_price = self.get_price(self.config.connector_name, self.config.trading_pair, PriceType.MidPrice)
+        mid_price = self.get_price(self.config.connector_name, self.config.trading_pair, PriceType.MidPrice)
+        if self._is_valid_price(mid_price):  # while the order book is empty, keep the last good price
+            self.mid_price = mid_price
         self.update_realized_pnl_metrics()
         self.update_inventory_metrics()
 
@@ -912,6 +1002,7 @@ class SymmetricGridExecutor(ExecutorBase):
                     "buy_state": level.buy_state.value,
                     "sell_state": level.sell_state.value,
                     "pending_side": level.pending_side,
+                    "carry_base": float(level.carry_base),
                 }
                 for level in self.grid_levels
             ],
@@ -994,9 +1085,8 @@ class SymmetricGridExecutor(ExecutorBase):
         CoinDCX has confirmed cancels for orders that went on to fill.
         """
         self._canceled_orders.append(tracked.order_id)
-        if tracked.order is not None and tracked.executed_amount_base > Decimal("0"):
-            self._record_fill(level, tracked, note="partly filled before cancel")
-        self._cancel_watch[tracked.order_id] = self._strategy.current_timestamp
+        self._record_partial_fill(level, tracked, note="partly filled before cancel")
+        self._cancel_watch[tracked.order_id] = (self._strategy.current_timestamp, level)
 
     def _record_late_fill(self, event: OrderFilledEvent):
         """Count a fill for an order whose cancel was already confirmed."""
@@ -1018,10 +1108,11 @@ class SymmetricGridExecutor(ExecutorBase):
             "executed_amount_quote": str(event.amount * event.price),
             "cumulative_fee_paid_quote": str(fee_quote),
         })
+        self._add_carry(self._cancel_watch[event.order_id][1], event.trade_type, event.amount)
 
     def _prune_cancel_watch(self):
         now = self._strategy.current_timestamp
-        for order_id, cancelled_at in list(self._cancel_watch.items()):
+        for order_id, (cancelled_at, _) in list(self._cancel_watch.items()):
             if now - cancelled_at > self._cancel_watch_seconds:
                 del self._cancel_watch[order_id]
 
@@ -1064,8 +1155,7 @@ class SymmetricGridExecutor(ExecutorBase):
         for level in self.grid_levels:
             if level.buy_order and event.order_id == level.buy_order.order_id:
                 self._failed_orders.append(level.buy_order.order_id)
-                if level.buy_order.order is not None and level.buy_order.executed_amount_base > Decimal("0"):
-                    self._record_fill(level, level.buy_order, note="partly filled before failing")
+                self._record_partial_fill(level, level.buy_order, note="partly filled before failing")
                 level_key = f"{level.id}_buy"
                 self._record_level_failure(level_key)
                 if is_balance_error:
@@ -1077,8 +1167,7 @@ class SymmetricGridExecutor(ExecutorBase):
                 level.reset_buy_order()
             if level.sell_order and event.order_id == level.sell_order.order_id:
                 self._failed_orders.append(level.sell_order.order_id)
-                if level.sell_order.order is not None and level.sell_order.executed_amount_base > Decimal("0"):
-                    self._record_fill(level, level.sell_order, note="partly filled before failing")
+                self._record_partial_fill(level, level.sell_order, note="partly filled before failing")
                 level_key = f"{level.id}_sell"
                 self._record_level_failure(level_key)
                 if is_balance_error:

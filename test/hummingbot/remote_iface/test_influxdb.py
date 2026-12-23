@@ -215,6 +215,47 @@ class InfluxDBWriterTest(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(0, writer.pending)
         self.assertTrue(any("rejected 1 points (HTTP 400)" in message for message in self.warnings()))
 
+    async def test_throttled_and_timed_out_writes_are_kept_and_retried(self):
+        for status in (408, 429, 503):
+            with self.subTest(status=status):
+                writer = self.writer(outcomes=[status, 204])
+                writer.add("t,bot=b x=1i 1")
+                writer.add("t,bot=b x=1i 2")
+                await writer.flush()
+                self.assertEqual(2, writer.pending)
+                self.assertEqual(1, len(writer._session.posts))  # not again before the next flush
+                self.assertTrue(any(f"HTTP {status}" in message for message in self.warnings()))
+                await writer.flush()
+                self.assertEqual(0, writer.pending)
+                self.assertEqual("t,bot=b x=1i 1\nt,bot=b x=1i 2", writer._session.posts[1][1])
+
+    async def test_a_batch_too_large_is_sent_in_smaller_ones(self):
+        writer = self.writer(outcomes=[413, 413], batch_size=8)
+        for i in range(10):
+            writer.add(f"t,bot=b x=1i {i}")
+        await writer.flush()
+        self.assertEqual(0, writer.pending)
+        sent = [body.split("\n") for _, body in writer._session.posts]
+        self.assertEqual([8, 4, 2, 2, 2, 2, 2], [len(batch) for batch in sent])
+        self.assertEqual([f"t,bot=b x=1i {i}" for i in range(10)],  # each point once, in order
+                         [line for batch in sent[2:] for line in batch])
+        self.assertEqual([], self.warnings())  # nothing was lost
+
+        writer.add("t,bot=b x=1i 10")
+        for i in range(8):
+            writer.add(f"t,bot=b x=1i {11 + i}")
+        await writer.flush()
+        self.assertEqual(8, len(writer._session.posts[-2][1].split("\n")))  # full batches again
+
+    async def test_a_single_point_too_large_is_dropped_and_the_rest_written(self):
+        writer = self.writer(outcomes=[413, 413])
+        writer.add("t,bot=b x=1i 1")
+        writer.add("t,bot=b x=1i 2")
+        await writer.flush()
+        self.assertEqual(0, writer.pending)
+        self.assertEqual("t,bot=b x=1i 2", writer._session.posts[-1][1])
+        self.assertTrue(any("rejected 1 points (HTTP 413)" in message for message in self.warnings()))
+
     async def test_refused_token_keeps_the_points_and_says_so(self):
         writer = self.writer(outcomes=[401])
         writer.add("t,bot=b x=1i 1")

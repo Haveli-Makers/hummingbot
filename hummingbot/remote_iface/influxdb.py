@@ -16,7 +16,7 @@ bots it deploys. Every point carries the bot's instance_id as its `bot` tag.
     start / stop   bot_lifecycle: started, then stopped on a clean stop, so the api-server counts it as stopped
 
 Nothing here can block or crash the bot: points are buffered and written once a second, and while InfluxDB is
-unreachable the newest 50,000 are kept.
+unreachable or refuses writes for now (HTTP 401, 403, 408, 429, 5xx) the newest 50,000 are kept.
 """
 import asyncio
 import itertools
@@ -30,6 +30,7 @@ import urllib.request
 from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
+from enum import Enum
 from typing import Any, Deque, Dict, List, Optional
 from urllib.parse import quote
 
@@ -111,6 +112,12 @@ def number(value: Any) -> Optional[float]:
     return result if math.isfinite(result) else None
 
 
+class WriteResult(Enum):
+    DONE = "done"  # written, or rejected as bad data: sending it again wouldn't help
+    RETRY = "retry"  # InfluxDB can't take it now: keep it for the next flush
+    TOO_LARGE = "too_large"  # send it again in smaller batches
+
+
 class InfluxDBWriter:
     """Buffers points and writes them in batches once a second. Never raises into the caller."""
 
@@ -165,11 +172,16 @@ class InfluxDBWriter:
 
     async def flush(self):
         async with self._lock:
+            batch_size = self._batch_size
             while self._buffer:
-                batch = [self._buffer.popleft() for _ in range(min(self._batch_size, len(self._buffer)))]
-                if not await self._post(batch):
-                    self._requeue(batch)
+                batch = [self._buffer.popleft() for _ in range(min(batch_size, len(self._buffer)))]
+                result = await self._post(batch)
+                if result is WriteResult.DONE:
+                    continue
+                self._requeue(batch)
+                if result is WriteResult.RETRY:
                     return
+                batch_size = len(batch) // 2
 
     async def _run(self):
         while True:
@@ -187,8 +199,8 @@ class InfluxDBWriter:
         for line in reversed(batch[-space:] if space > 0 else []):
             self._buffer.appendleft(line)
 
-    async def _post(self, batch: List[str]) -> bool:
-        """True when the batch is done with (written, or rejected as bad data); False to retry it later."""
+    async def _post(self, batch: List[str]) -> WriteResult:
+        """Sends one batch. Only a batch InfluxDB rejects as bad data is dropped, with a warning."""
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10),
                                                   headers={"Authorization": f"Bearer {self._config.token}"})
@@ -201,15 +213,17 @@ class InfluxDBWriter:
         except Exception as e:
             self._warn(f"InfluxDB at {self._config.url} is unreachable ({e!r}); keeping the newest "
                        f"{self._buffer.maxlen} points until it is back.")
-            return False
+            return WriteResult.RETRY
         if status < 300:
-            return True
-        if status in (401, 403) or status >= 500:
+            return WriteResult.DONE
+        if status == 413 and len(batch) > 1:
+            return WriteResult.TOO_LARGE
+        if status in (401, 403, 408, 429) or status >= 500:
             self._warn(f"InfluxDB answered HTTP {status}"
                        + (": check INFLUXDB_TOKEN." if status in (401, 403) else f": {body}"))
-            return False
+            return WriteResult.RETRY
         self._warn(f"InfluxDB rejected {len(batch)} points (HTTP {status}): {body}")
-        return True
+        return WriteResult.DONE
 
     def _warn(self, message: str):
         now = time.monotonic()

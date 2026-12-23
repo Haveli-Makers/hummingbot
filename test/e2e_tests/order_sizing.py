@@ -11,6 +11,11 @@ so the cheapest run uses the smallest order the exchange accepts, on the pair wi
 the tightest spread. The resting orders of tests 02-07 never fill, so their price
 offsets cost nothing.
 
+On a perpetual exchange the paid tests (18, 19, 21 of test_perpetual_e2e.py) open
+a position at the market and close it again: the same sum with taker fees on both
+legs and no tax. What the account needs there is margin, order value ÷ leverage,
+not the whole order value (see margin_needed).
+
 Pure functions only: no connector, no network and no .env, so they can be unit
 tested offline. test_connector_e2e.py feeds them the connector's trading rules,
 order books, fee rates and balances.
@@ -43,6 +48,11 @@ TAKER_PREMIUM = Decimal("0.01")
 
 # Test 05 holds three resting buys at once.
 MAX_RESTING_BUYS = 3
+
+# Perpetual tests: leverage set before any order when .env leaves {KEY}_LEVERAGE
+# empty, and how many fill sizes the partial-close test (21) opens.
+DEFAULT_LEVERAGE = 5
+PARTIAL_CLOSE_MULTIPLE = 2
 
 # Price offsets used when .env leaves them empty: 5% from mid, too far to fill in
 # the seconds an order rests, and inside CoinDCX's ±20% price band.
@@ -176,6 +186,27 @@ def quote_needed(
         MAX_RESTING_BUYS * resting_amount * resting_price,
         fill_size * best_ask * (1 + TAKER_PREMIUM),
     )
+
+
+def margin_needed(
+    resting_amount: Decimal,
+    resting_price: Decimal,
+    fill_size: Decimal,
+    best_ask: Decimal,
+    leverage: int,
+) -> Decimal:
+    """
+    Most margin a perpetual run locks at once: three resting orders (test 05), or
+    the partial-close test's position of two fill sizes at ask + 1% (test 21), each
+    divided by the leverage.
+    """
+    if leverage < 1:
+        raise ValueError(f"leverage must be at least 1, got {leverage}")
+    largest_value = max(
+        MAX_RESTING_BUYS * resting_amount * resting_price,
+        PARTIAL_CLOSE_MULTIPLE * fill_size * best_ask * (1 + TAKER_PREMIUM),
+    )
+    return largest_value / leverage
 
 
 @dataclass

@@ -12,6 +12,10 @@ trade history).
 > 10) buy and sell at the market and cost real money; they run only when you add
 > `--paid`, which prints each exchange's estimated cost before its first paid order.
 > See [Running the Tests](#running-the-tests).
+>
+> **Perpetual (futures) exchanges** such as `coindcx_perpetual` run the free tests 01–06
+> and 09 too, plus their own tests 11–21 in `test_perpetual_e2e.py`: funding, leverage,
+> margin and positions. See [Perpetual Tests (11–21)](#perpetual-tests-1121).
 
 ---
 ## Table of Contents
@@ -19,6 +23,7 @@ trade history).
 - [Configuration](#configuration)
 - [Running the Tests](#running-the-tests)
 - [The 10 Tests](#the-10-tests)
+- [Perpetual Tests (11–21)](#perpetual-tests-1121)
 - [Adding a New Exchange](#adding-a-new-exchange)
 - [How It Works Internally](#how-it-works-internally)
 - [Troubleshooting](#troubleshooting)
@@ -183,6 +188,20 @@ pair the exchange doesn't list stops the run with its name.
 
 An empty `{KEY}_CRED_…=` line is not passed to the connector, so an optional setting can stay blank.
 
+### 6. CoinDCX Perpetual (futures)
+
+`.env.example` has a `COINDCX_PERPETUAL` block. Use a **test account's** futures keys, with
+margin in its futures wallet (INR or USDT; set `coindcx_perpetual_margin_currency` to match).
+
+| Setting | What it does |
+|---|---|
+| `COINDCX_PERPETUAL_PAIR_CANDIDATES=TRX-USDT,XRP-USDT,DOGE-USDT,SOL-USDT` | Every contract is quoted in USDT; these have the smallest minimum (6 USDT). The cheapest to open and close is tested |
+| `COINDCX_PERPETUAL_LEVERAGE=5` | Set on the pair before any order. Margin locked = order value ÷ leverage: at 5x the smallest TRX order locks ≈ ₹125. Stay within the pair's published maximum (TRX 20x, SOL 5x). CoinDCX doesn't hold to it: its limit depends on the position size (it accepted 21x on TRX, and refused 1000x saying the limit is 30x) |
+| `coindcx_perpetual_proxy_url` | Optional: REST and both Socket.IO streams go through it. Required when the key is bound to the proxy's IP: CoinDCX answers a direct connection with 401 "Invalid credentials", and without the proxy on the streams no order, position or balance update arrives (tests 18 and 19 fail) |
+
+The connector converts an INR wallet to USDT at CoinDCX's spot USDT-INR price, so balances
+in the log are in USDT; the paid cost line shows INR too.
+
 ### Global timing defaults
 
 ```ini
@@ -200,8 +219,8 @@ kinds of test, and each has its own command:
 
 | Command | Runs | Cost |
 |---|---|---|
-| `pytest test/e2e_tests/ -v` | **Free tests**: 01–06 and 09. Their orders rest far from the market and never fill. The paid tests show as `SKIPPED (costs real money …)` | Nothing |
-| `pytest test/e2e_tests/ -v --paid` | **Paid tests only**: 07, 08 and 10. They buy and sell at the market | Real money: about 1–1.5 INR per buy-and-sell on the INR exchanges, two per exchange |
+| `pytest test/e2e_tests/ -v` | **Free tests**: 01–06 and 09; on perpetual exchanges also 11–17. Their orders rest far from the market and never fill. The paid tests show as `SKIPPED (costs real money …)` | Nothing |
+| `pytest test/e2e_tests/ -v --paid` | **Paid tests only**: 07, 08 and 10 on spot exchanges, 18–21 on perpetual ones. They trade at the market | Real money: about 1–1.5 INR per buy-and-sell on the INR exchanges, two per exchange; about 0.75 INR per open-and-close on CoinDCX perpetual, four per run |
 
 The first line of every run says which kind it is (`FREE run` / `PAID run`). In a paid
 run, each exchange prints a line like this **before its first paid order**:
@@ -212,6 +231,11 @@ PAID [coindcx] ETH-INR: 2 buy-and-sells of 0.0008 ETH at the market (tests 07, 1
 
 The estimate is worked out from the live order book and fee rates, for the tests that
 run (one buy-and-sell each for 07 and 10; 08 places no order: it checks the fills 07 makes).
+A perpetual exchange prints its own line from `test_perpetual_e2e.py`:
+
+```
+PAID [coindcx_perpetual] TRX-USDT: 4 open-and-closes of a 22 TRX position at the market, 5x leverage (tests 18, 19, 21). Estimated cost ≈ 0.0305 USDT ≈ 2.99 INR (≈ 0.0076 each: spread + taker fee on both legs).
+```
 
 ```bash
 # Check the .env without placing any order: lists the tests a command would run
@@ -240,10 +264,18 @@ pytest test/e2e_tests/ -v -x
 pytest test/e2e_tests/ -v -s
 ```
 
-Every test in `test_connector_e2e.py` is marked `@pytest.mark.free` or
-`@pytest.mark.paid(round_trips=N)` (N = buy-and-sells it makes); `conftest.py` picks the
-tests from those marks, and stops the run if a test has neither. A new test that places
-an order which can fill must be marked `paid`.
+Every test in `test_connector_e2e.py` and `test_perpetual_e2e.py` is marked
+`@pytest.mark.free` or `@pytest.mark.paid(round_trips=N)` (N = buy-and-sells, or opens and
+closes, it makes); `conftest.py` picks the tests from those marks, and stops the run if a
+test has neither. A new test that places an order which can fill must be marked `paid`.
+Tests 07, 08 and 10 are also marked `@pytest.mark.spot_only`: on a perpetual exchange they
+show as `SKIPPED (spot only …)`.
+
+```bash
+# Only the perpetual tests (11-21), free then paid
+pytest test/e2e_tests/test_perpetual_e2e.py -v
+pytest test/e2e_tests/test_perpetual_e2e.py -v --paid
+```
 
 > **Important**: Run from the repo root so Python finds the `hummingbot` package.
 > The `test/e2e_tests/pytest.ini` is picked up automatically as the rootdir config
@@ -275,6 +307,46 @@ when the account already holds the base asset, it sells some of yours. Test 10 b
 spread, the fees, and on INR sells 1% TDS, which is why `LIMIT_SELL_AMOUNT` is sized to
 the exchange's minimum (see [Automatic order sizing](#automatic-order-sizing)). Teardown cancels the orders this run placed;
 `cancel_all()` only touches the connector's own orders, never others on the account.
+
+---
+
+## Perpetual Tests (11–21)
+
+`test_perpetual_e2e.py` runs on every enabled exchange whose connector is a derivative
+(Hummingbot's own registry says which), with its own connector session. On those
+exchanges the tests above run too: every order of 02–06 opens a position (it rests far
+from the market, so it never fills), and 07, 08 and 10 are skipped as spot only.
+
+| # | Name | Costs money? | What it checks |
+|---|---|---|---|
+| 11 | `test_11_funding_info_matches_rest` | Free (places no order) | Mark price within 1% of the order book; next funding time in the next 8 h, on the hour; rate below 1%; the cached funding info matches REST |
+| 12 | `test_12_leverage_set_and_refused` | Free (places no order) | `{KEY}_LEVERAGE` is accepted; 1000x is refused and leaves the leverage unchanged (the log shows the exchange's reason, and the published maximum for reference) |
+| 13 | `test_13_position_mode_oneway_only` | Free (places no order) | One-way mode is accepted with a success event; hedge, when unsupported, is refused and the mode stays one-way |
+| 14 | `test_14_resting_buy_locks_margin` | Free | A resting buy locks about value ÷ leverage of the wallet (0.5–1.5×); cancelling gives it back |
+| 15 | `test_15_resting_short_without_coins` | Free | A resting sell that opens a short is accepted with no coin held, locks margin, and gives it back on cancel |
+| 16 | `test_16_close_only_with_no_position` | Free | A close-only limit opens nothing (refused, or left resting and cancelled: the log says which); a close-only market order does not fill |
+| 17 | `test_17_positions_and_balance_match_rest` | Free (places no order) | The positions cache matches REST, no position on the pair, longs and shorts post the same collateral, the balance cache matches REST |
+| 18 | `test_18_long_open_and_close` | **Paid**: one open-and-close | The position (size, side, entry ≈ fill price, leverage) arrives over the user stream and REST; a close-only close leaves it flat; the wallet moves by the fills' PnL minus fees |
+| 19 | `test_19_short_open_and_close` | **Paid**: one open-and-close | The same, short |
+| 20 | `test_20_fills_match_rest` | **Paid**: places no order, but checks the fills of 18 and 19 | Each fill is marked OPEN or CLOSE, pays its fee in the collateral token (USDT), and REST trade history agrees |
+| 21 | `test_21_partial_close` | **Paid**: two open-and-closes | Opens twice the size, closes half (half is left), then the rest |
+
+**Sizing by margin.** The fixture sets `{KEY}_LEVERAGE` (default 5) on the pair before any
+order, and checks margin (value ÷ leverage) instead of coin balances. The automatic sizing
+costs an open-and-close as spread + taker fee on both legs (no TDS on futures), and needs
+the margin of three resting orders (test 05) or the two-size position of test 21.
+
+**Safety net.** A pair the account already holds a position on is refused before any order:
+the tests close only positions they open. When a test or the run ends, any position left
+on the pair is closed with a close-only limit priced 1% through the book (CoinDCX refuses
+close-only market orders), after a 0.5 s pause for released margin to settle. If that
+fails, the log says `FLATTEN FAILED … CLOSE IT ON THE EXCHANGE`.
+
+**Margin comes back late.** CoinDCX keeps a cancelled order's margin locked for some
+seconds, and its own wallet reports the lower figure until then. So teardown waits up to
+60 s (`_MARGIN_RELEASE_WAIT`; after cancelling several orders at once it has taken 30–43 s) for the wallet to get back to its starting figure, and logs
+`Teardown: margin back after Ns`, or a warning if it never does. The release checks of 14
+and 15 and the wallet check of 18, 19 and 21 wait as long, and log how long they took.
 
 ---
 
@@ -318,8 +390,12 @@ start_network()
     ├── test_01 … test_08 (share the same connector instance)
     │
     ▼
-teardown: cancel() all in_flight_orders → cancel_all() → stop_network()
+teardown: cancel() all in_flight_orders → cancel_all() → (perpetual: close any position
+          on the pair, wait for the margin) → stop_network()
 ```
+
+Each test file opens its own session (`open_connector()` in `test_connector_e2e.py`), so a
+perpetual exchange connects twice in one run: once for 01–10, once for 11–21.
 
 The `cx` pytest fixture is **module-scoped** so a single connector instance is
 shared across all 8 tests for one exchange. This mirrors real strategy usage and

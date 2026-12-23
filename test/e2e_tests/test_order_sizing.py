@@ -160,6 +160,21 @@ class BookCostTests(unittest.TestCase):
         self.assertEqual(D("300"), sizing.quote_needed(D("1"), D("100"), D("1"), D("100")))
         self.assertEqual(D("505"), sizing.quote_needed(D("1"), D("100"), D("5"), D("100")))
 
+    def test_margin_needed_divides_three_resting_orders_by_the_leverage(self):
+        # 3 × 22 × 0.27 = 17.82 beats 2 × 22 × 0.285 × 1.01 = 12.6654; ÷ 5x
+        self.assertEqual(D("3.564"), sizing.margin_needed(D("22"), D("0.27"), D("22"), D("0.285"), 5))
+
+    def test_margin_needed_counts_the_partial_close_position_of_two_fill_sizes(self):
+        # 2 × 10 × 100 × 1.01 = 2020 beats 3 × 1 × 100 = 300; ÷ 4x
+        self.assertEqual(D("505"), sizing.margin_needed(D("1"), D("100"), D("10"), D("100"), 4))
+
+    def test_margin_needed_at_1x_is_the_whole_value(self):
+        self.assertEqual(D("2020"), sizing.margin_needed(D("1"), D("100"), D("10"), D("100"), 1))
+
+    def test_margin_needed_refuses_leverage_below_1(self):
+        with self.assertRaises(ValueError):
+            sizing.margin_needed(D("1"), D("100"), D("1"), D("100"), 0)
+
 
 class ChoosePairTests(unittest.TestCase):
 

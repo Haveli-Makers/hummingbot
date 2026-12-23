@@ -943,7 +943,8 @@ class CoindcxExchange(ExchangePyBase):
                                      trading_pairs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         """
         Fetches raw fills for this account directly from CoinDCX's account-wide
-        trade history endpoint.
+        trade history endpoint. Errors are raised to the caller, so an empty list
+        always means there are no fills.
         """
         params: Dict[str, Any] = {"limit": limit}
         if start_time is not None:
@@ -951,32 +952,25 @@ class CoindcxExchange(ExchangePyBase):
         if end_time is not None:
             params["to_timestamp"] = end_time
 
-        try:
-            trades = await self._api_post(
-                path_url=CONSTANTS.TRADE_HISTORY_ACCOUNT_PATH_URL,
-                data=params,
-                is_auth_required=True,
-            )
-            return trades if isinstance(trades, list) else []
-        except Exception as e:
-            self.logger().error(f"Error fetching account-wide trade history: {e}")
-            return []
+        trades = await self._api_post(
+            path_url=CONSTANTS.TRADE_HISTORY_ACCOUNT_PATH_URL,
+            data=params,
+            is_auth_required=True,
+        )
+        if not isinstance(trades, list):
+            raise IOError(f"Unexpected CoinDCX trade history response: {str(trades)[:200]}")
+        return trades
 
     async def get_open_orders(self) -> List[OpenOrder]:
         """
         Every open order on the account in this connector's trading pairs, whoever placed it: this connector, another
-        bot on the same account, or a person. Read from CoinDCX's active orders endpoint, one call per pair. Errors are
-        raised to the caller.
+        bot on the same account, or a person. Read from CoinDCX's active orders endpoint, every page of each pair. Errors
+        are raised to the caller.
         """
         open_orders: List[OpenOrder] = []
         for trading_pair in self._trading_pairs or []:
             symbol = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
-            response = await self._api_post(
-                path_url=CONSTANTS.ACTIVE_ORDERS_PATH_URL,
-                data={"market": symbol},
-                is_auth_required=True)
-            orders = response.get("orders", []) if isinstance(response, dict) else (response or [])
-            for order in orders:
+            for order in await self._fetch_active_orders(symbol):
                 amount = Decimal(str(order.get("total_quantity") or 0))
                 remaining = Decimal(str(order.get("remaining_quantity", amount) or 0))
                 open_orders.append(OpenOrder(

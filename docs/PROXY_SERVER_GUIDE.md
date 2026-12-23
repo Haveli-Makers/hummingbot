@@ -6,9 +6,9 @@ bound to an IP. If your hummingbot instance runs on a machine whose IP is not
 whitelisted, every API call will be rejected with an authentication or
 IP-restriction error.
 
-Connectors with proxy support today: `csx`, `ajaib` and `coindcx`, plus
-`coindcx_perpetual` for REST only (its Socket.IO streams still connect
-directly, see 3.4).
+Connectors with proxy support today: `csx`, `ajaib`, `coindcx` and
+`coindcx_perpetual` (both CoinDCX connectors send REST and their Socket.IO
+streams through it, see 3.4).
 
 The proxy covers the connector's own traffic. Candle feeds
 (`hummingbot/data_feed/candles_feed/`) are built by `CandlesFactory` from a

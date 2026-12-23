@@ -240,6 +240,7 @@ class CoindcxPerpetualDerivative(PerpetualDerivativePyBase):
             connector=self,
             api_factory=self._web_assistants_factory,
             domain=self._domain,
+            proxy_url=self._proxy_url or None,
         )
 
     def _create_user_stream_data_source(self) -> UserStreamTrackerDataSource:
@@ -249,6 +250,7 @@ class CoindcxPerpetualDerivative(PerpetualDerivativePyBase):
             connector=self,
             api_factory=self._web_assistants_factory,
             domain=self._domain,
+            proxy_url=self._proxy_url or None,
         )
 
     async def start_network(self):

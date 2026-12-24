@@ -1,43 +1,41 @@
 import asyncio
-import json
-import time
-from typing import Any, List, Optional
-
-import aiohttp
+import logging
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from hummingbot.connector.exchange.wazirx import wazirx_constants as CONSTANTS
-from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
+from hummingbot.core.utils.async_utils import safe_ensure_future
+from hummingbot.core.web_assistant.connections.data_types import WSJSONRequest
+from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
+from hummingbot.core.web_assistant.ws_assistant import WSAssistant
+from hummingbot.logger import HummingbotLogger
+
+if TYPE_CHECKING:
+    from hummingbot.connector.exchange.wazirx.wazirx_exchange import WazirxExchange
 
 
 class WazirxAPIUserStreamDataSource(UserStreamTrackerDataSource):
     """
-    User stream data source for WazirX using the account WebSocket.
+    The WazirX account stream: order updates (orderUpdate), the account's own trades (ownTrade) and balance changes
+    (outboundAccountPosition), for the whole account.
 
-    WazirX user-data streams (per https://docs.wazirx.com) work like this:
-      1. Obtain an ``auth_key`` from the REST create_auth_token endpoint.
-      2. Open a websocket to ``wss://stream.wazirx.com/stream``.
-      3. Send a subscribe frame that carries the auth_key:
-         ``{"event": "subscribe", "streams": [...], "auth_key": "<key>"}``.
-      4. The server pushes messages shaped ``{"data": {...}, "stream": "<name>"}``.
-
-    Subscribed streams:
-      • outboundAccountPosition — balance snapshots (data.B = [{a, b, l}, ...])
-      • orderUpdate            — order state changes
-      • ownTrade               — your own fills
-
-    Each pushed message is forwarded verbatim to the connector's
-    ``_user_stream_event_listener``, which routes on the ``stream`` field.
-
-    NOTE: the previous implementation was a REST poller that only fetched open
-    orders (unauthenticated) and never balances/fills, so the in-memory balance
-    cache was never updated by the user stream. This is the real account WS.
+    Subscribing takes an auth key from the signed create_auth_token endpoint, asked for again on each connection.
+    WazirX answers the ping sent every WS_PING_INTERVAL seconds with a pong, so a connection that sends nothing for
+    PRIVATE_STREAM_SILENCE_S is dead; it is dropped and reconnected. WazirX doesn't resend what it sent while a
+    connection was down, so after each subscription the connector reads the account over REST
+    (WazirxExchange._sync_after_user_stream_gap).
     """
 
-    SUBSCRIBE_STREAMS = ["outboundAccountPosition", "orderUpdate", "ownTrade"]
+    _logger: Optional[HummingbotLogger] = None
 
-    def __init__(self, auth: Any, trading_pairs: Optional[List[str]] = None,
-                 connector: Optional[ExchangePyBase] = None, api_factory=None,
+    # A connection that was subscribed is reconnected this many seconds after it ends.
+    RECONNECT_AFTER_DROP_DELAY = 1.0
+
+    def __init__(self,
+                 auth: Any,
+                 trading_pairs: Optional[List[str]] = None,
+                 connector: Optional["WazirxExchange"] = None,
+                 api_factory: Optional[WebAssistantsFactory] = None,
                  domain: str = CONSTANTS.DEFAULT_DOMAIN):
         super().__init__()
         self._auth = auth
@@ -45,141 +43,167 @@ class WazirxAPIUserStreamDataSource(UserStreamTrackerDataSource):
         self._connector = connector
         self._api_factory = api_factory
         self._domain = domain
-        self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
-        self._last_recv_time = 0.0
-
-    @property
-    def last_recv_time(self) -> float:
-        return self._last_recv_time
+        self._connected_at = 0.0
+        self._last_message_at = 0.0
+        self._subscribed_before = False
+        self._ended_because: Optional[str] = None
+        # Account messages that came before the subscription's acknowledgement, queued first.
+        self._early_messages: List[Dict[str, Any]] = []
 
     async def listen_for_user_stream(self, output: asyncio.Queue):
+        """
+        Keeps the account stream connected: connects, subscribes, and queues the account's messages until the
+        connection ends, then reconnects. A subscribed connection is reconnected after RECONNECT_AFTER_DROP_DELAY; a
+        connection or subscription that failed is retried after WS_RECONNECT_DELAY, doubled after each next failure up
+        to WS_MAX_RECONNECT_DELAY. Meanwhile the connector reads the account over REST every few seconds.
+        """
+        failures = 0
         while True:
-            session: Optional[aiohttp.ClientSession] = None
-            ping_task: Optional[asyncio.Task] = None
+            subscribed = False
+            reason = "WazirX closed the connection"
+            self._ended_because = None
             try:
-                # auth_key is required on the subscribe frame for private streams.
-                # force_refresh: a cached key can be nearly expired by the time a
-                # reconnect re-subscribes, which would silently fail the subscribe.
-                auth_key = await self._auth.get_ws_auth_key(force_refresh=True)
-
-                session = aiohttp.ClientSession()
-                # heartbeat=None: WazirX expects an application-level ping
-                # ({"event": "ping"}) rather than a websocket-protocol ping.
-                self._ws = await session.ws_connect(CONSTANTS.WSS_URL, heartbeat=None)
-
-                await self._ws.send_json({
-                    "event": "subscribe",
-                    "streams": self.SUBSCRIBE_STREAMS,
-                    "auth_key": auth_key,
-                })
-                self.logger().info(
-                    "WazirX user stream subscribed "
-                    "(outboundAccountPosition, orderUpdate, ownTrade)."
-                )
-
-                ping_task = asyncio.create_task(self._ping_loop())
-
-                async for msg in self._ws:
-                    if msg.type == aiohttp.WSMsgType.TEXT:
-                        try:
-                            data = json.loads(msg.data)
-                        except Exception:
-                            self.logger().warning(
-                                f"WazirX user stream sent a non-JSON frame: {msg.data!r}")
-                            continue
-                        if self._handle_frame(data, output):
-                            break  # subscribe was rejected — reconnect
-                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                        break
-
+                self._ws_assistant = await self._connected_websocket_assistant()
+                await self._subscribe_channels(websocket_assistant=self._ws_assistant)
+                subscribed = True
+                failures = 0
+                self._catch_up(reconnected=self._subscribed_before)
+                self._subscribed_before = True
+                await self._process_websocket_messages(websocket_assistant=self._ws_assistant, queue=output)
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                self.logger().error(
-                    "Error in WazirX user stream. Reconnecting in 5s.", exc_info=True
-                )
+            except Exception as e:
+                reason = str(e) or type(e).__name__
             finally:
-                # NOTE: no backoff sleep in this finally. UserStreamTracker.stop()
-                # cancels this task and awaits it, so a sleep here would run on the
-                # CancelledError path too and add ~5s to every connector stop/restart.
-                if ping_task is not None:
-                    ping_task.cancel()
-                if self._ws is not None:
-                    try:
-                        await self._ws.close()
-                    except Exception:
-                        pass
-                    self._ws = None
-                if session is not None:
-                    await session.close()
-            # Reached only on a normal break/exception, never on cancellation.
-            await self._sleep(5.0)
+                await self._on_user_stream_interruption(websocket_assistant=self._ws_assistant)
+                self._ws_assistant = None
+            reason = self._ended_because or reason
+            if subscribed:
+                delay = self.RECONNECT_AFTER_DROP_DELAY
+                lasted = self._time() - self._connected_at
+                if lasted >= CONSTANTS.WS_CONNECTION_LIFETIME - 60:
+                    self.logger().info(f"The WazirX account stream closed after {lasted / 60:.0f} minutes, as WazirX "
+                                       f"closes every connection after 30; reconnecting.")
+                else:
+                    self.logger().warning(f"The WazirX account stream stopped after {lasted:.0f} s ({reason}); "
+                                          f"reconnecting.")
+            else:
+                failures += 1
+                delay = min(CONSTANTS.WS_RECONNECT_DELAY * 2 ** (failures - 1), CONSTANTS.WS_MAX_RECONNECT_DELAY)
+                self.logger().warning(f"Could not subscribe to the WazirX account stream ({reason}); retrying in "
+                                      f"{delay:g} s. The account is read over REST meanwhile.")
+            await self._sleep(delay)
 
-    def _handle_frame(self, data: Any, output: asyncio.Queue) -> bool:
+    async def _connected_websocket_assistant(self) -> WSAssistant:
+        ws = await self._api_factory.get_ws_assistant()
+        await ws.connect(ws_url=CONSTANTS.WSS_URL, ping_timeout=CONSTANTS.WS_HEARTBEAT_TIME_INTERVAL)
+        self._connected_at = self._time()
+        return ws
+
+    async def _subscribe_channels(self, websocket_assistant: WSAssistant):
         """
-        Route one decoded frame. Returns True if the socket should be torn down.
-
-        Only frames carrying ``stream`` are real account data, and only those and
-        the ``subscribed`` ack may refresh ``last_recv_time``. The account streams
-        push only on change, so on an idle account the ack is the one sign that the
-        subscribe worked; without it the connector never reports ready.
-        Stamping it for every TEXT frame made a failed
-        subscribe look healthy: the 30s app-level ping keeps producing pongs, so
-        ``_is_user_stream_initialized()`` reports ready and ``_get_poll_interval()``
-        picks LONG_POLL_INTERVAL — REST polling slows down while zero account data
-        is arriving. That is the exact silent-stale-cache failure this connector's
-        rewrite set out to remove.
+        Subscribes to the account's streams with a new auth key, and waits for WazirX to accept the subscription.
+        Raises if WazirX refuses it or doesn't answer within WS_SUBSCRIBE_TIMEOUT seconds.
         """
-        if not isinstance(data, dict):
-            return False
-
-        if data.get("stream"):
-            self._last_recv_time = time.time()
-            output.put_nowait(data)
-            return False
-
-        event = str(data.get("event") or "")
-        if event == "pong":
-            return False
-        if event in ("subscribed", "unsubscribed", "subscribe", "unsubscribe"):
-            self.logger().info(f"WazirX user stream {event}: {data}")
-            if event == "subscribed":
-                self._last_recv_time = time.time()
-            return False
-        if event == "error" or "error" in data:
-            # A rejected auth_key lands here. Surface it loudly and force a
-            # reconnect (with a fresh key) instead of sitting on a dead socket.
-            self.logger().error(
-                f"WazirX user stream error frame — account data is NOT flowing: {data}")
-            return True
-
-        self.logger().warning(f"Unrecognised WazirX user stream frame (ignored): {data}")
-        return False
-
-    async def _ping_loop(self):
+        auth_key = await self._get_auth_key()
+        await websocket_assistant.send(WSJSONRequest(payload={
+            "event": CONSTANTS.WS_SUBSCRIBE_EVENT,
+            "streams": list(CONSTANTS.PRIVATE_STREAMS),
+            "auth_key": auth_key,
+        }))
         try:
-            while True:
-                await asyncio.sleep(CONSTANTS.WS_HEARTBEAT_TIME_INTERVAL)
-                if self._ws is not None and not self._ws.closed:
-                    await self._ws.send_json({"event": "ping"})
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            # Without pings WazirX idles the socket out. Close it, so the listener's
-            # loop ends and reconnects now instead.
-            self.logger().warning("WazirX user stream ping failed; reconnecting.", exc_info=True)
-            ws = self._ws
-            if ws is not None:
-                try:
-                    await ws.close()
-                except Exception:
-                    pass
+            await asyncio.wait_for(self._wait_for_subscription(websocket_assistant),
+                                   timeout=CONSTANTS.WS_SUBSCRIBE_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise IOError(f"WazirX didn't answer the subscription within {CONSTANTS.WS_SUBSCRIBE_TIMEOUT:g} s")
+        self.logger().info("Subscribed to the WazirX account stream (orders, own trades, balances).")
 
-    async def stop(self):
-        if self._ws is not None:
+    async def _get_auth_key(self) -> str:
+        """A key for the private streams from create_auth_token (signed, through the connector's API key pool)."""
+        response = await self._connector._wazirx_request(
+            method="POST", path=CONSTANTS.CREATE_AUTH_TOKEN_PATH_URL, is_auth_required=True)
+        auth_key = response.get("auth_key") if isinstance(response, dict) else None
+        if not isinstance(auth_key, str) or not auth_key:
+            fields = sorted(response) if isinstance(response, dict) else type(response).__name__
+            raise IOError(f"WazirX answered create_auth_token without an auth key (got {fields})")
+        return auth_key
+
+    async def _wait_for_subscription(self, websocket_assistant: WSAssistant):
+        self._early_messages = []
+        while True:
+            response = await websocket_assistant.receive()
+            if response is None:
+                raise ConnectionError("the connection closed before WazirX answered the subscription")
+            data = response.data
+            if not isinstance(data, dict):
+                continue
+            event = data.get("event")
+            if event == CONSTANTS.WS_SUBSCRIBED_EVENT:
+                return
+            if event == CONSTANTS.WS_ERROR_EVENT:
+                raise IOError(f"WazirX refused the subscription: {data.get('data')}")
+            if data.get("stream") in CONSTANTS.PRIVATE_STREAMS:
+                self._early_messages.append(data)
+
+    def _catch_up(self, reconnected: bool):
+        """Has the connector read over REST what the stream may have missed before this subscription."""
+        sync = getattr(self._connector, "_sync_after_user_stream_gap", None)
+        if asyncio.iscoroutinefunction(sync):
+            safe_ensure_future(sync(reconnected=reconnected))
+
+    async def _process_websocket_messages(self, websocket_assistant: WSAssistant, queue: asyncio.Queue):
+        """Queues the account's messages until the connection ends; pings it, and drops it when it goes silent."""
+        self._last_message_at = self._time()
+        for data in self._early_messages:
+            queue.put_nowait(data)
+        self._early_messages = []
+        helpers = [asyncio.create_task(self._ping_loop(websocket_assistant)),
+                   asyncio.create_task(self._watch_for_silence(websocket_assistant))]
+        try:
+            async for ws_response in websocket_assistant.iter_messages():
+                data = ws_response.data
+                if not isinstance(data, dict):
+                    continue
+                self._last_message_at = self._time()
+                if data.get("stream") in CONSTANTS.PRIVATE_STREAMS:
+                    queue.put_nowait(data)
+                elif data.get("event") == CONSTANTS.WS_ERROR_EVENT:
+                    self.logger().warning(f"The WazirX account stream reported an error: {data.get('data')}")
+        finally:
+            for helper in helpers:
+                helper.cancel()
+            await asyncio.gather(*helpers, return_exceptions=True)
+
+    async def _send_ping(self, websocket_assistant: WSAssistant):
+        await websocket_assistant.send(WSJSONRequest(payload={"event": CONSTANTS.WS_PING_EVENT}))
+
+    async def _ping_loop(self, websocket_assistant: WSAssistant):
+        """Pings every WS_PING_INTERVAL seconds: WazirX closes a private stream after 30 minutes without a ping."""
+        while True:
+            await self._sleep(CONSTANTS.WS_PING_INTERVAL)
             try:
-                await self._ws.close()
-            except Exception:
-                pass
-            self._ws = None
-        await super().stop()
+                await self._send_ping(websocket_assistant)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # the connection is closing; reading it ends the session
+                self.logger().debug(f"Could not ping the WazirX account stream: {e}")
+                return
+
+    async def _watch_for_silence(self, websocket_assistant: WSAssistant):
+        """Drops the connection once it has sent nothing, not even a pong, for PRIVATE_STREAM_SILENCE_S seconds."""
+        while True:
+            await self._sleep(1.0)
+            silent_for = self._time() - self._last_message_at
+            if silent_for >= CONSTANTS.PRIVATE_STREAM_SILENCE_S:
+                self._ended_because = f"it sent nothing for {silent_for:.0f} s"
+                try:
+                    await websocket_assistant.disconnect()
+                except Exception as e:
+                    self.logger().debug(f"Could not close the silent WazirX account stream: {e}")
+                return
+
+    @classmethod
+    def logger(cls) -> HummingbotLogger:
+        if cls._logger is None:
+            cls._logger = logging.getLogger(HummingbotLogger.logger_name_for_class(cls))
+        return cls._logger

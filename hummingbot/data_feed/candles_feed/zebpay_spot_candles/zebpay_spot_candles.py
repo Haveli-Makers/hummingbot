@@ -39,7 +39,7 @@ def _retryable_errors() -> Tuple[type, ...]:
     errors: Tuple[type, ...] = (aiohttp.ClientError, asyncio.TimeoutError, OSError)
     try:
         from python_socks import ProxyError
-    except ImportError: 
+    except ImportError:
         return errors
     return errors + (ProxyError,)
 
@@ -62,7 +62,7 @@ def _discard_on_dead_loop(factory: Any) -> None:
         session.detach()
         if connector is not None:
             try:
-                connector._close()  
+                connector._close()
             except Exception:
                 logging.getLogger(__name__).debug("Error releasing a dead-loop Zebpay proxy connector.", exc_info=True)
         setattr(factory, attr, None)

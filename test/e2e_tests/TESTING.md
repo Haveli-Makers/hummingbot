@@ -199,8 +199,9 @@ margin in its futures wallet (INR or USDT; set `coindcx_perpetual_margin_currenc
 | `COINDCX_PERPETUAL_LEVERAGE=5` | Set on the pair before any order. Margin locked = order value ÷ leverage: at 5x the smallest TRX order locks ≈ ₹125. Stay within the pair's published maximum (TRX 20x, SOL 5x). CoinDCX doesn't hold to it: its limit depends on the position size (it accepted 21x on TRX, and refused 1000x saying the limit is 30x) |
 | `coindcx_perpetual_proxy_url` | Optional: REST and both Socket.IO streams go through it. Required when the key is bound to the proxy's IP: CoinDCX answers a direct connection with 401 "Invalid credentials", and without the proxy on the streams no order, position or balance update arrives (tests 18 and 19 fail) |
 
-The connector converts an INR wallet to USDT at CoinDCX's spot USDT-INR price, so balances
-in the log are in USDT; the paid cost line shows INR too.
+The connector converts an INR wallet to USDT at CoinDCX's own futures conversion rate (a fixed
+106 INR per USDT in Dec 2026, not the spot price), so balances in the log are in USDT; the
+paid cost line shows INR too.
 
 ### Global timing defaults
 
@@ -220,7 +221,7 @@ kinds of test, and each has its own command:
 | Command | Runs | Cost |
 |---|---|---|
 | `pytest test/e2e_tests/ -v` | **Free tests**: 01–06 and 09; on perpetual exchanges also 11–17. Their orders rest far from the market and never fill. The paid tests show as `SKIPPED (costs real money …)` | Nothing |
-| `pytest test/e2e_tests/ -v --paid` | **Paid tests only**: 07, 08 and 10 on spot exchanges, 18–21 on perpetual ones. They trade at the market | Real money: about 1–1.5 INR per buy-and-sell on the INR exchanges, two per exchange; about 0.75 INR per open-and-close on CoinDCX perpetual, four per run |
+| `pytest test/e2e_tests/ -v --paid` | **Paid tests only**: 07, 08 and 10 on spot exchanges, 18–21 on perpetual ones. They trade at the market | Real money: about 1–1.5 INR per buy-and-sell on the INR exchanges, two per exchange; about 0.8 INR per open-and-close on CoinDCX perpetual, four per run |
 
 The first line of every run says which kind it is (`FREE run` / `PAID run`). In a paid
 run, each exchange prints a line like this **before its first paid order**:

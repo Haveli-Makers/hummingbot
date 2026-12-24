@@ -63,10 +63,11 @@ class CoindcxPerpetualDerivative(PerpetualDerivativePyBase):
     USDT: the collateral token stays USDT (see ``get_buy_collateral_token``) and
     ``_update_balances`` publishes the INR wallet's USDT equivalent rather than
     its native amount, so required collateral and available balance are
-    commensurate. The conversion uses the public ``USDTINR`` spot ticker, which
-    can sit 1-2% away from CoinDCX's internal
-    ``settlement_currency_conversion_price``; the published buying power is
-    therefore approximate, and slightly conservative when the spot rate is high.
+    commensurate. The conversion uses CoinDCX's own futures conversion rate
+    (``conversion_price``, the rate it locks and settles INR margin at), which is
+    fixed rather than market-driven and can sit far from the ``USDTINR`` spot
+    price (106.0 against 97.75 on 24 Dec 2026). The spot ticker is only a
+    fallback, with a warning, for when that rate has never been readable.
     """
 
     web_utils = web_utils
@@ -98,6 +99,8 @@ class CoindcxPerpetualDerivative(PerpetualDerivativePyBase):
         # Cached margin-currency -> quote-currency rate (see _margin_conversion_rate).
         self._conversion_rate: Optional[Decimal] = None
         self._conversion_rate_ts: float = 0.0
+        # Where the cached rate came from: "exchange" (CoinDCX's own rate) or "spot".
+        self._conversion_rate_source: Optional[str] = None
 
         # Order events that arrived before _place_order recorded the exchange id,
         # held as (exchange_order_id, payload, buffered_at) in arrival order.
@@ -240,6 +243,7 @@ class CoindcxPerpetualDerivative(PerpetualDerivativePyBase):
             connector=self,
             api_factory=self._web_assistants_factory,
             domain=self._domain,
+            proxy_url=self._proxy_url or None,
         )
 
     def _create_user_stream_data_source(self) -> UserStreamTrackerDataSource:
@@ -249,6 +253,7 @@ class CoindcxPerpetualDerivative(PerpetualDerivativePyBase):
             connector=self,
             api_factory=self._web_assistants_factory,
             domain=self._domain,
+            proxy_url=self._proxy_url or None,
         )
 
     async def start_network(self):
@@ -807,8 +812,13 @@ class CoindcxPerpetualDerivative(PerpetualDerivativePyBase):
     async def _margin_conversion_rate(self) -> Optional[Decimal]:
         """
         Units of the margin currency per 1 unit of the quote currency (e.g. INR
-        per USDT), from CoinDCX's public spot ticker. Cached briefly since it is
-        only used to value the wallet, not to price orders.
+        per USDT): CoinDCX's own futures conversion rate, the one it locks and
+        settles INR margin at. Cached briefly since it is only used to value the
+        wallet, not to price orders.
+
+        That rate is fixed rather than market-driven, so when it cannot be read
+        the last one read is kept. Only when none has been read yet does the spot
+        ticker stand in, with a warning.
         """
         if self._margin_currency == CONSTANTS.QUOTE_CURRENCY:
             return Decimal("1")
@@ -818,8 +828,57 @@ class CoindcxPerpetualDerivative(PerpetualDerivativePyBase):
                 and now - self._conversion_rate_ts < CONSTANTS.CONVERSION_RATE_TTL):
             return self._conversion_rate
 
+        try:
+            rate = await self._exchange_conversion_rate()
+            failure = f"no {self._margin_currency} conversion_price in the reply"
+        except Exception as exception:
+            rate, failure = None, str(exception)
+
+        if rate:
+            if self._conversion_rate_source == "spot":
+                self.logger().info(
+                    f"CoinDCX's {self._margin_currency} futures conversion rate is readable again: "
+                    f"1 {CONSTANTS.QUOTE_CURRENCY} = {rate} {self._margin_currency}.")
+            self._conversion_rate, self._conversion_rate_source = rate, "exchange"
+            self._conversion_rate_ts = now
+            return rate
+
+        if self._conversion_rate_source == "exchange":
+            self.logger().warning(
+                f"Could not read CoinDCX's {self._margin_currency} futures conversion rate ({failure}); "
+                f"keeping the last one: 1 {CONSTANTS.QUOTE_CURRENCY} = {self._conversion_rate} "
+                f"{self._margin_currency}.")
+            self._conversion_rate_ts = now
+            return self._conversion_rate
+
         market = CONSTANTS.CONVERSION_MARKET.format(
             quote=CONSTANTS.QUOTE_CURRENCY, margin=self._margin_currency)
+        spot = await self._spot_conversion_rate(market)
+        if spot:
+            self.logger().warning(
+                f"Could not read CoinDCX's {self._margin_currency} futures conversion rate ({failure}); "
+                f"the current conversion rate is the {market} spot rate: "
+                f"1 {CONSTANTS.QUOTE_CURRENCY} = {spot} {self._margin_currency}.")
+            self._conversion_rate, self._conversion_rate_source = spot, "spot"
+            self._conversion_rate_ts = now
+            return spot
+        return self._conversion_rate
+
+    async def _exchange_conversion_rate(self) -> Optional[Decimal]:
+        """CoinDCX's ``conversion_price`` for the margin currency, or None if the reply has none."""
+        reply = await self._api_get(path_url=CONSTANTS.CONVERSIONS_PATH_URL, is_auth_required=True)
+        for row in reply if isinstance(reply, list) else [reply]:
+            if (isinstance(row, dict)
+                    and str(row.get("margin_currency_short_name", "")).upper() == self._margin_currency
+                    and str(row.get("target_currency_short_name")
+                            or CONSTANTS.QUOTE_CURRENCY).upper() == CONSTANTS.QUOTE_CURRENCY):
+                rate = Decimal(str(row.get("conversion_price") or 0))
+                if rate > s_decimal_0:
+                    return rate
+        return None
+
+    async def _spot_conversion_rate(self, market: str) -> Optional[Decimal]:
+        """The public spot ticker's last price for ``market`` (e.g. USDTINR), or None."""
         try:
             rest_assistant = await self._web_assistants_factory.get_rest_assistant()
             tickers = await rest_assistant.execute_request(
@@ -831,14 +890,12 @@ class CoindcxPerpetualDerivative(PerpetualDerivativePyBase):
                 if ticker.get("market") == market:
                     rate = Decimal(str(ticker.get("last_price", 0) or 0))
                     if rate > s_decimal_0:
-                        self._conversion_rate = rate
-                        self._conversion_rate_ts = now
                         return rate
             self.logger().warning(f"Spot market {market} not found; cannot value the "
                                   f"{self._margin_currency} margin wallet.")
         except Exception as exception:
-            self.logger().warning(f"Failed fetching the {market} conversion rate: {exception}")
-        return self._conversion_rate
+            self.logger().warning(f"Failed fetching the {market} spot rate: {exception}")
+        return None
 
     # ---- positions -----------------------------------------------------------
 

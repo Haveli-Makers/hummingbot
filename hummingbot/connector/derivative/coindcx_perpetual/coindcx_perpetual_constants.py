@@ -56,8 +56,14 @@ WALLETS_PATH_URL = "/exchange/v1/derivatives/futures/wallets"
 # Ledger of position transactions; ``stage=funding`` yields funding payments.
 TRANSACTIONS_PATH_URL = "/exchange/v1/derivatives/futures/positions/transactions"
 
-# Public spot ticker, used only to price the margin wallet in the quote currency
-# when margining in something other than USDT (e.g. INR).
+# CoinDCX's own USDT<>INR rate for INR-margined futures (signed GET): the rate it
+# locks and settles INR margin at, also stamped on every INR order as
+# ``settlement_currency_conversion_price``. Fixed rather than market-driven: 106.0
+# against a 97.75 USDTINR spot price on 24 Dec 2026.
+CONVERSIONS_PATH_URL = "/api/v1/derivatives/futures/data/conversions"
+
+# Public spot ticker: the fallback price of the margin wallet in the quote
+# currency, used only when CoinDCX's conversion rate has never been readable.
 SPOT_TICKER_PATH_URL = "/exchange/ticker"
 # Spot market that prices one unit of the quote currency in the margin currency.
 CONVERSION_MARKET = "{quote}{margin}"
@@ -184,6 +190,7 @@ RATE_LIMITS = [
     RateLimit(limit_id=TRADES_PATH_URL, limit=2000, time_interval=ONE_MINUTE),
     RateLimit(limit_id=WALLETS_PATH_URL, limit=2000, time_interval=ONE_MINUTE),
     RateLimit(limit_id=TRANSACTIONS_PATH_URL, limit=2000, time_interval=ONE_MINUTE),
+    RateLimit(limit_id=CONVERSIONS_PATH_URL, limit=2000, time_interval=ONE_MINUTE),
     RateLimit(limit_id=SPOT_TICKER_PATH_URL, limit=2000, time_interval=ONE_MINUTE),
 ]
 

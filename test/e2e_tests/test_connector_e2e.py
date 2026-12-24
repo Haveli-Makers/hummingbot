@@ -6,38 +6,60 @@ api-server or any other intermediary is involved.  Each connector is
 instantiated, started (start_network), exercised, and stopped inside the
 module-scoped pytest fixture.
 
-Tests covered:
-  1. Order book        — structure, sort order, no-crossed-book, snapshot consistency
-  2. Create order      — limit buy appears in in_flight_orders, exchange-acknowledged
-  3. Active orders     — order listed among open in_flight_orders
-  4. Cancel order      — order leaves in_flight_orders / reaches terminal state
-  5. Cancel all        — 3 orders placed; cancel_all() removes every one
-  6. Edit order        — cancel + re-create at a new price; verify price and new id
-  7. Balance + sell    — available balance decreases after sell, recovers on cancel
-  8. Trade fills       — OrderFilledEvent structure and field validation
+Tests covered (FREE = its orders never fill, costs nothing; PAID = buys and
+sells at the market, costs real money):
+   1. Order book        FREE  structure, sort order, no-crossed-book, snapshot consistency
+   2. Create order      FREE  limit buy appears in in_flight_orders, exchange-acknowledged
+   3. Active orders     FREE  order listed among open in_flight_orders
+   4. Cancel order      FREE  order leaves in_flight_orders / reaches terminal state
+   5. Cancel all        FREE  3 orders placed; cancel_all() removes every one
+   6. Edit order        FREE  cancel + re-create at a new price; verify price and new id
+   7. Balance + sell    PAID  available balance decreases after sell, recovers on cancel
+   8. Trade fills       PAID  OrderFilledEvent structure (checks the fills test 7 makes)
+   9. Last trade price  FREE  cached last-trade price vs REST
+  10. Balance stream    PAID  a filled order moves the balance through the user stream
 
 Configuration
 ─────────────
 Copy  test/e2e_tests/.env.example → test/e2e_tests/.env  and fill in values.
 Enable an exchange:  TEST_{NAME}=true
 Credentials:         {NAME}_CRED_{exact_connector_param}=value
+Order sizes:         leave {NAME}_LIMIT_BUY_AMOUNT / _LIMIT_SELL_AMOUNT empty and
+                     they are sized from the exchange's own rules once connected:
+                     the smallest orders it accepts (see order_sizing.py).
+Cheapest pair:       {NAME}_PAIR_CANDIDATES=BTC-INR,ETH-INR,USDT-INR picks the one
+                     whose fill round trip costs the least.
 
-Run all enabled exchanges:
+Free tests, all enabled exchanges (paid tests show as skipped):
     pytest test/e2e_tests/ -v
+
+Paid tests only; each exchange's estimated cost is printed before its first order:
+    pytest test/e2e_tests/ -v --paid
 
 Filter to one exchange:
     pytest test/e2e_tests/ -v -k binance
+
+Every test is marked @pytest.mark.free or @pytest.mark.paid (conftest.py); a
+test with neither stops the run.
+
+Perpetual exchanges (e.g. TEST_COINDCX_PERPETUAL=true) run tests 01-06 and 09
+here too: every order opens a position, sized by margin (value ÷ leverage). Tests
+07, 08 and 10 sell coins the account holds, so they are spot only; on perpetual
+exchanges test_perpetual_e2e.py (tests 11-21) covers funding, leverage, margin
+and positions instead.
 """
 
 import asyncio
+import contextlib
 import logging
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Dict, List, Optional
+from test.e2e_tests import order_sizing as sizing
+from typing import Dict, List, Optional, Tuple
 
 import pytest
 import pytest_asyncio
@@ -45,7 +67,7 @@ from dotenv import dotenv_values
 
 from hummingbot.client.config.config_helpers import get_connector_class
 from hummingbot.client.settings import AllConnectorSettings
-from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.event.event_listener import EventListener
 from hummingbot.core.event.events import MarketEvent, MarketOrderFailureEvent, OrderFilledEvent
@@ -116,8 +138,11 @@ class ExchangeConfig:
     key: str
     connector_name: str
     trading_pair: str
-    limit_buy_amount: Decimal
-    limit_sell_amount: Decimal
+    # Resting buys of tests 02-06; they never fill. None until the fixture sizes it.
+    limit_buy_amount: Optional[Decimal]
+    # Bought and sold back by tests 07 and 10: the only orders that cost money.
+    # None until the fixture sizes it.
+    limit_sell_amount: Optional[Decimal]
     buy_price_offset: float
     sell_price_offset: float
     edit_price_multiplier: float
@@ -129,6 +154,56 @@ class ExchangeConfig:
     # (CoinSwitch). For every other connector an empty REST trade history is a
     # real failure of the fill pipeline and must fail the suite, not skip it.
     no_rest_trade_history: bool = False
+    # Pairs to choose from; the fixture sets trading_pair to the cheapest one.
+    pair_candidates: List[str] = field(default_factory=list)
+    # Raises the minimum order value the sizing aims for (in quote currency).
+    min_order_value: Optional[Decimal] = None
+    # True when the fixture sized at least one amount from the exchange's rules.
+    auto_sized: bool = False
+    # True skips the paid tests (07, 08, 10) on this exchange even with --paid
+    # (ZebPay: no order there may fill).
+    no_paid_tests: bool = False
+    # Estimated cost of one buy-and-sell of limit_sell_amount (quote currency);
+    # set by the fixture, None when it can't be priced.
+    fill_round_trip_cost: Optional[Decimal] = None
+    # A perpetual (derivative) connector: orders open and close positions.
+    is_perpetual: bool = False
+    # Perpetuals only: leverage set on the chosen pair before any order.
+    leverage: int = sizing.DEFAULT_LEVERAGE
+    # Perpetuals with a margin wallet in another currency (CoinDCX INR margin):
+    # that currency and its units per 1 quote, to show costs in it too.
+    margin_currency: Optional[str] = None
+    margin_rate: Optional[Decimal] = None
+
+    def __post_init__(self) -> None:
+        # What .env set, so a second connector session (test_perpetual_e2e.py)
+        # starts from it rather than from the first session's choices.
+        self._env_choices = (self.trading_pair, self.limit_buy_amount, self.limit_sell_amount)
+
+    def reset_sizing(self) -> None:
+        """Back to the .env values before the fixture picks a pair and sizes orders again."""
+        self.trading_pair, self.limit_buy_amount, self.limit_sell_amount = self._env_choices
+        self.auto_sized = False
+        self.fill_round_trip_cost = None
+
+
+def _env_decimal(name: str) -> Optional[Decimal]:
+    raw = (_env.get(name) or "").strip()
+    return Decimal(raw) if raw else None
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = (_env.get(name) or "").strip()
+    return float(raw) if raw else default
+
+
+def _is_perpetual_connector(connector_name: str) -> bool:
+    """True for a derivative connector, by Hummingbot's own registry (by name if that can't load)."""
+    try:
+        return connector_name in AllConnectorSettings.get_derivative_names()
+    except Exception as exc:
+        _log.warning(f"connector registry unavailable ({exc!r}); judging {connector_name} by its name")
+        return connector_name.endswith("_perpetual")
 
 
 def _get_configured_exchanges() -> List[ExchangeConfig]:
@@ -145,21 +220,30 @@ def _get_configured_exchanges() -> List[ExchangeConfig]:
         for k, v in _env.items():
             if k.startswith(cred_pfx) and v and v.strip():
                 credentials[k[len(cred_pfx):]] = v.strip()
+        candidates = sizing.parse_pair_list(_env.get(f"{pfx}PAIR_CANDIDATES"))
+        trading_pair = (_env.get(f"{pfx}TRADING_PAIR") or "").strip().upper() or "ETH-USDT"
+        connector_name = _env.get(f"{pfx}CONNECTOR_NAME") or key.lower()
         configs.append(ExchangeConfig(
             key=key,
-            connector_name=_env.get(f"{pfx}CONNECTOR_NAME") or key.lower(),
-            trading_pair=_env.get(f"{pfx}TRADING_PAIR") or "ETH-USDT",
-            limit_buy_amount=Decimal(_env.get(f"{pfx}LIMIT_BUY_AMOUNT") or "0.001"),
-            limit_sell_amount=Decimal(_env.get(f"{pfx}LIMIT_SELL_AMOUNT") or "0.001"),
-            buy_price_offset=float(_env.get(f"{pfx}BUY_PRICE_OFFSET") or "0.80"),
-            sell_price_offset=float(_env.get(f"{pfx}SELL_PRICE_OFFSET") or "1.20"),
-            edit_price_multiplier=float(_env.get(f"{pfx}EDIT_PRICE_MULTIPLIER") or "0.78"),
+            connector_name=connector_name,
+            is_perpetual=_is_perpetual_connector(connector_name),
+            leverage=int(_env.get(f"{pfx}LEVERAGE") or sizing.DEFAULT_LEVERAGE),
+            # With candidates this is provisional until the fixture picks one.
+            trading_pair=candidates[0] if candidates else trading_pair,
+            limit_buy_amount=_env_decimal(f"{pfx}LIMIT_BUY_AMOUNT"),
+            limit_sell_amount=_env_decimal(f"{pfx}LIMIT_SELL_AMOUNT"),
+            buy_price_offset=_env_float(f"{pfx}BUY_PRICE_OFFSET", sizing.AUTO_BUY_PRICE_OFFSET),
+            sell_price_offset=_env_float(f"{pfx}SELL_PRICE_OFFSET", sizing.AUTO_SELL_PRICE_OFFSET),
+            edit_price_multiplier=_env_float(f"{pfx}EDIT_PRICE_MULTIPLIER", sizing.AUTO_EDIT_PRICE_MULTIPLIER),
+            pair_candidates=candidates if len(candidates) > 1 else [],
+            min_order_value=_env_decimal(f"{pfx}MIN_ORDER_VALUE"),
             credentials=credentials,
             order_propagation_wait=int(_env.get(f"{pfx}ORDER_PROPAGATION_WAIT") or str(_DEFAULT_ORDER_WAIT)),
             cancel_propagation_wait=int(_env.get(f"{pfx}CANCEL_PROPAGATION_WAIT") or str(_DEFAULT_CANCEL_WAIT)),
             ready_timeout=int(_env.get(f"{pfx}READY_TIMEOUT") or str(_DEFAULT_READY_WAIT)),
             no_rest_trade_history=(
                 (_env.get(f"{pfx}NO_REST_TRADE_HISTORY") or "").strip().lower() == "true"),
+            no_paid_tests=(_env.get(f"{pfx}NO_PAID_TESTS") or "").strip().lower() == "true",
         ))
     return sorted(configs, key=lambda c: c.key)
 
@@ -222,6 +306,9 @@ class ConnectorWrapper:
         self.cancel_wait = cfg.cancel_propagation_wait
         self._fill_collector = _FillCollector()
         self._failure_collector = _FailCollector()
+        # Perpetuals: (order, position action) of every order the paid tests
+        # filled, so test 20 can check their fills against REST afterwards.
+        self.filled_orders: List[tuple] = []
         # Surface (don't swallow) registration failures — a swallowed TypeError
         # here previously left the collectors unregistered and fills uncaptured.
         try:
@@ -287,20 +374,147 @@ def get_mid_price(cx: ConnectorWrapper) -> Decimal:
     return (Decimal(str(bids[0].price)) + Decimal(str(asks[0].price))) / Decimal("2")
 
 
-def place_limit_buy(cx: ConnectorWrapper, price: Decimal) -> str:
-    client_id = cx.connector.buy(
-        cx.cfg.trading_pair, cx.cfg.limit_buy_amount, OrderType.LIMIT, price,
-    )
-    assert client_id, "connector.buy() returned an empty order id"
+def order_kwargs(cx: ConnectorWrapper, action: PositionAction = PositionAction.OPEN) -> dict:
+    """Extra buy()/sell() arguments: perpetual orders must say whether they open or close a position."""
+    return {"position_action": action} if cx.cfg.is_perpetual else {}
+
+
+def place_order(cx: ConnectorWrapper, side: TradeType, amount: Decimal, price: Decimal,
+                action: PositionAction = PositionAction.OPEN,
+                order_type: OrderType = OrderType.LIMIT) -> str:
+    """Place an order on the test pair; on a perpetual exchange it opens (or closes) a position."""
+    place = cx.connector.buy if side == TradeType.BUY else cx.connector.sell
+    client_id = place(cx.cfg.trading_pair, amount, order_type, price, **order_kwargs(cx, action))
+    assert client_id, f"connector.{side.name.lower()}() returned an empty order id"
     return client_id
+
+
+def place_limit_buy(cx: ConnectorWrapper, price: Decimal) -> str:
+    return place_order(cx, TradeType.BUY, cx.cfg.limit_buy_amount, price)
 
 
 def place_limit_sell(cx: ConnectorWrapper, price: Decimal) -> str:
-    client_id = cx.connector.sell(
-        cx.cfg.trading_pair, cx.cfg.limit_sell_amount, OrderType.LIMIT, price,
-    )
-    assert client_id, "connector.sell() returned an empty order id"
-    return client_id
+    return place_order(cx, TradeType.SELL, cx.cfg.limit_sell_amount, price)
+
+
+# ─── Perpetual positions ──────────────────────────────────────────────────────
+# With no Clock attached nothing polls positions, so the cache moves only by the
+# user stream or by refresh_positions() (REST).
+
+# CoinDCX releases a cancelled or closed order's margin about 0.5 s after the
+# ack; a close-only order sent sooner can be refused with "Insufficient funds".
+_MARGIN_SETTLE_DELAY = 0.5
+# CoinDCX gives a cancelled order's margin back late: 5 s after a cancel its own REST
+# wallet still showed it locked (23 Dec), and after test 05's cancel_all it took 30-43 s.
+# Checks that read margin back wait this long.
+_MARGIN_RELEASE_WAIT = 60
+
+
+async def refresh_positions(cx: ConnectorWrapper) -> None:
+    """Re-read positions from REST into the connector's cache (best-effort)."""
+    update_fn = getattr(cx.connector, "_update_positions", None)
+    if update_fn is None:
+        return
+    try:
+        await update_fn()
+    except Exception as exc:
+        cx.log(f"_update_positions() failed: {exc!r}", "warning")
+
+
+def position_on_pair(cx: ConnectorWrapper):
+    """The cached open position on the test pair, or None."""
+    for position in getattr(cx.connector, "account_positions", {}).values():
+        if position.trading_pair == cx.cfg.trading_pair and position.amount != 0:
+            return position
+    return None
+
+
+def crossing_price(cx: ConnectorWrapper, side: TradeType) -> Decimal:
+    """A limit price 1% through the book, so the order fills at once at the best price."""
+    bids, asks = get_orderbook_snapshot(cx)
+    assert bids and asks, f"[{cx.cfg.connector_name}] order book empty for {cx.cfg.trading_pair}"
+    if side == TradeType.BUY:
+        return round(Decimal(str(asks[0].price)) * (1 + sizing.TAKER_PREMIUM), 8)
+    return round(Decimal(str(bids[0].price)) * (1 - sizing.TAKER_PREMIUM), 8)
+
+
+async def flatten_position(cx: ConnectorWrapper, why: str) -> bool:
+    """
+    Safety net: close any position on the test pair with a close-only limit order
+    priced 1% through the book (CoinDCX refuses close-only market orders). Returns
+    True once the pair is flat. Spot exchanges have no positions: always True.
+    """
+    if not cx.cfg.is_perpetual:
+        return True
+    for _ in range(3):
+        await refresh_positions(cx)
+        position = position_on_pair(cx)
+        if position is None:
+            return True
+        side = TradeType.SELL if position.amount > 0 else TradeType.BUY
+        amount = abs(position.amount)
+        cx.log(f"FLATTEN ({why}): closing {position.position_side.name} {amount} {cx.cfg.trading_pair} "
+               f"with a close-only {side.name}", "warning")
+        await asyncio.sleep(_MARGIN_SETTLE_DELAY)
+        try:
+            client_id = place_order(cx, side, amount, crossing_price(cx, side), PositionAction.CLOSE)
+        except Exception as exc:
+            cx.log(f"FLATTEN: could not place the close order: {exc!r}", "error")
+            continue
+        await wait_until_not_active(cx, client_id, timeout=cx.order_wait + 10)
+        await ensure_order_cancelled(cx, client_id)
+        await _capture_fills(cx, client_id, attempts=1)
+    await refresh_positions(cx)
+    position = position_on_pair(cx)
+    if position is not None:
+        cx.log(f"FLATTEN FAILED ({why}): {position.position_side.name} {position.amount} "
+               f"{cx.cfg.trading_pair} is still open. CLOSE IT ON THE EXCHANGE.", "error")
+    return position is None
+
+
+async def refresh_balances(cx: ConnectorWrapper) -> None:
+    update_fn = getattr(cx.connector, "_update_balances", None)
+    if update_fn is None:
+        return
+    try:
+        await update_fn()
+    except Exception as exc:
+        cx.log(f"_update_balances() failed: {exc!r}", "warning")
+
+
+async def poll_available(cx: ConnectorWrapper, token: str, done,
+                         timeout: float = _MARGIN_RELEASE_WAIT) -> Tuple[Decimal, float]:
+    """
+    Re-read balances from REST every 2 s until done(available) holds or the
+    timeout passes. Returns the last available balance and the seconds waited.
+    """
+    start = time.monotonic()
+    while True:
+        await refresh_balances(cx)
+        available = cx.connector.get_available_balance(token)
+        waited = time.monotonic() - start
+        if done(available) or waited >= timeout:
+            return available, waited
+        await asyncio.sleep(2)
+
+
+async def _wait_for_margin_back(cx: ConnectorWrapper, token: str, start_available: Decimal) -> None:
+    """
+    Teardown on perpetuals: wait for the wallet to get back the margin of the
+    orders this session cancelled, so the next session (or run) starts with all
+    of it. Paid tests' fees and PnL move the wallet a little; one resting order
+    locks far more, so a tenth of one order's margin is allowed.
+    """
+    name = cx.cfg.connector_name
+    slack = margin_for(cx, cx.cfg.limit_buy_amount, get_mid_price(cx)) * Decimal("0.1")
+    available, waited = await poll_available(cx, token, lambda a: a >= start_available - slack)
+    if available >= start_available - slack:
+        _log.info(f"[{name}] Teardown: margin back after {waited:.0f}s "
+                  f"({available:.6f} {token} available, {start_available:.6f} at the start)")
+    else:
+        _log.warning(f"[{name}] Teardown: {available:.6f} {token} available after {waited:.0f}s, "
+                     f"{start_available:.6f} at the start: the exchange has not given back all the margin "
+                     f"of the cancelled orders yet, so the next session may start with less.")
 
 
 def cancel_order(cx: ConnectorWrapper, client_id: str) -> None:
@@ -454,6 +668,10 @@ async def _reverse_if_filled(cx: ConnectorWrapper, client_id: str) -> None:
     ]
     if not fills:
         return
+    if cx.cfg.is_perpetual:
+        # A fill opened a position: close it rather than trade the opposite way.
+        await flatten_position(cx, f"order {client_id} filled")
+        return
     total_amount = sum(f.amount for f in fills)
     if total_amount <= Decimal("0"):
         return
@@ -513,12 +731,25 @@ async def assert_sufficient_balance(
         except Exception:
             pass
     base, quote = cx.cfg.trading_pair.split("-")
+    if cx.cfg.is_perpetual:
+        _check_margin(cx, trade_type, amount, price)
+        return
     if trade_type == TradeType.BUY:
         required = amount * price
         available = cx.connector.get_available_balance(quote)
         cx.log_check(f"{quote}_balance_for_buy",
                      actual=f"{available:.4f}", expected=f">= {required:.4f}")
         if available < required:
+            if cx.cfg.auto_sized:
+                pytest.skip(
+                    f"\n[{cx.cfg.connector_name}] Insufficient {quote} for buy order.\n\n"
+                    f"  Order needs : {required:.4f} {quote}  "
+                    f"({amount} {base} × {price:.2f} {quote}/{base})\n"
+                    f"  Account has : {available:.4f} {quote}\n\n"
+                    f"  The amount is already the smallest order {cx.cfg.connector_name} accepts "
+                    f"(sized from its trading rules), so a smaller one would be rejected.\n"
+                    f"  FIX — add {quote} to the account."
+                )
             max_safe = available / price if price > 0 else Decimal("0")
             pytest.skip(
                 f"\n[{cx.cfg.connector_name}] Insufficient {quote} for buy order.\n\n"
@@ -534,6 +765,14 @@ async def assert_sufficient_balance(
         cx.log_check(f"{base}_balance_for_sell",
                      actual=f"{available:.8f}", expected=f">= {amount:.8f}")
         if available < amount:
+            if cx.cfg.auto_sized:
+                pytest.skip(
+                    f"\n[{cx.cfg.connector_name}] Insufficient {base} for sell order.\n\n"
+                    f"  Order needs : {amount:.8f} {base}\n"
+                    f"  Account has : {available:.8f} {base}\n\n"
+                    f"  The amount is already the smallest order {cx.cfg.connector_name} accepts, "
+                    f"so a smaller one would be rejected."
+                )
             pytest.skip(
                 f"\n[{cx.cfg.connector_name}] Insufficient {base} for sell order.\n\n"
                 f"  Order needs : {amount:.8f} {base}\n"
@@ -542,6 +781,40 @@ async def assert_sufficient_balance(
                 f"    {cx.cfg.key}_LIMIT_SELL_AMOUNT={float(available * Decimal('0.95')):.8f}\n"
                 f"  (95% of your {base} balance)"
             )
+
+
+def margin_for(cx: ConnectorWrapper, amount: Decimal, price: Decimal) -> Decimal:
+    """Margin a perpetual order locks: its value ÷ the leverage (fees aside)."""
+    return amount * price / Decimal(cx.cfg.leverage)
+
+
+def collateral_token(cx: ConnectorWrapper, trade_type: TradeType) -> str:
+    connector = cx.connector
+    if trade_type == TradeType.BUY:
+        return connector.get_buy_collateral_token(cx.cfg.trading_pair)
+    return connector.get_sell_collateral_token(cx.cfg.trading_pair)
+
+
+def _check_margin(cx: ConnectorWrapper, trade_type, amount: Decimal, price: Decimal) -> None:
+    """Perpetuals: skip the test when the account lacks the margin an order locks (buy or sell alike)."""
+    token = collateral_token(cx, trade_type)
+    required = margin_for(cx, amount, price)
+    available = cx.connector.get_available_balance(token)
+    cx.log_check(f"{token}_margin_for_{trade_type.name.lower()}",
+                 actual=f"{available:.4f}", expected=f">= {required:.4f}",
+                 note=f"{amount} × {price} ÷ {cx.cfg.leverage}x")
+    if available >= required:
+        return
+    wallet = ""
+    if cx.cfg.margin_currency and cx.cfg.margin_rate:
+        wallet = (f" (≈ {required * cx.cfg.margin_rate:.2f} {cx.cfg.margin_currency} needed, "
+                  f"≈ {available * cx.cfg.margin_rate:.2f} in the {cx.cfg.margin_currency} margin wallet)")
+    pytest.skip(
+        f"\n[{cx.cfg.connector_name}] Not enough margin for a {trade_type.name} order.\n\n"
+        f"  Order locks : {required:.4f} {token}  ({amount} × {price} ÷ {cx.cfg.leverage}x leverage)\n"
+        f"  Account has : {available:.4f} {token}{wallet}\n\n"
+        f"  FIX — add margin to the futures wallet, or raise {cx.cfg.key}_LEVERAGE in .env."
+    )
 
 
 async def _poll_balance_increase(
@@ -579,11 +852,14 @@ async def _poll_balance_decrease(
     cx: ConnectorWrapper,
     token: str,
     baseline: Decimal,
-    threshold_fraction: Decimal = Decimal("0.1"),
+    sold_amount: Decimal,
     timeout: int = 30,
 ) -> bool:
-    """Poll until get_available_balance(token) drops below baseline * threshold_fraction.
-    Returns True when balance has fallen far enough. Refreshes cache via REST every 5 s."""
+    """Poll until get_available_balance(token) is down by at least 90% of sold_amount
+    from baseline (the 10% slack covers rounding). Measuring the drop, not how close
+    the balance gets to zero, keeps coins the account already held from making a
+    filled sell look unfilled. Returns True once it is. Refreshes cache via REST every 5 s."""
+    target = baseline - sold_amount * Decimal("0.9")
     update_fn = getattr(cx.connector, "_update_balances", None)
     deadline = time.monotonic() + timeout
     next_refresh = time.monotonic()
@@ -596,7 +872,7 @@ async def _poll_balance_decrease(
                 pass
             next_refresh = time.monotonic() + 5
         avail = cx.connector.get_available_balance(token)
-        if avail < baseline * threshold_fraction:
+        if avail <= target:
             return True
     return False
 
@@ -911,6 +1187,252 @@ async def _capture_fills(cx: ConnectorWrapper, client_order_id: Optional[str] = 
     return len(cx.collected_fills)
 
 
+# ─── Automatic order sizing ───────────────────────────────────────────────────
+# Runs once the connector is ready: every input comes from the exchange through
+# the connector (trading rules, order books, fee rates, balances), so it adds no
+# API calls. The maths lives in order_sizing.py.
+
+
+def _book_levels(connector, trading_pair: str):
+    """(bids, asks) of a pair's cached order book as (price, amount) Decimals, best first."""
+    book = connector.get_order_book(trading_pair)
+    bids = [(Decimal(str(e.price)), Decimal(str(e.amount))) for e in book.bid_entries()]
+    asks = [(Decimal(str(e.price)), Decimal(str(e.amount))) for e in book.ask_entries()]
+    return bids, asks
+
+
+def _taker_fee(connector, name: str, base: str, quote: str, side: TradeType,
+               amount: Decimal, price: Decimal, perpetual: bool = False) -> Decimal:
+    """The connector's taker fee rate for a pair, or 0 (with a warning) if it can't say."""
+    # By keyword: a perpetual get_fee takes position_action before amount.
+    kwargs = {"amount": amount, "price": price, "is_maker": False}
+    if perpetual:
+        kwargs["position_action"] = PositionAction.OPEN
+    try:
+        fee = connector.get_fee(base, quote, OrderType.LIMIT, side, **kwargs)
+        return Decimal(str(fee.percent or 0))
+    except Exception as exc:
+        _log.warning(f"[{name}]   no {side.name} fee rate for {base}-{quote} ({exc!r}); costing it at 0")
+        return Decimal("0")
+
+
+def _estimate_pair(connector, cfg: ExchangeConfig, trading_pair: str) -> Optional[sizing.PairEstimate]:
+    """Order sizes and fill round-trip cost for one pair, or None if it has no rule or no book."""
+    name = cfg.connector_name
+    rule = connector.trading_rules.get(trading_pair)
+    try:
+        bids, asks = _book_levels(connector, trading_pair)
+    except Exception as exc:
+        _log.warning(f"[{name}]   {trading_pair}: no order book ({exc!r})")
+        return None
+    if rule is None or not bids or not asks:
+        _log.warning(f"[{name}]   {trading_pair}: skipped — "
+                     f"{'no trading rule' if rule is None else 'one side of the order book is empty'}")
+        return None
+
+    base, quote = trading_pair.split("-")
+    min_value, source = sizing.min_order_value(
+        name, quote, [rule.min_notional_size, rule.min_order_value], cfg.min_order_value)
+    step = rule.min_base_amount_increment
+    best_bid, best_ask = bids[0][0], asks[0][0]
+    mid = (best_bid + best_ask) / 2
+    perp = cfg.is_perpetual
+    buy_fee = _taker_fee(connector, name, base, quote, TradeType.BUY, step, best_ask, perp)
+    sell_fee = _taker_fee(connector, name, base, quote, TradeType.SELL, step, best_bid, perp)
+
+    resting = (cfg.limit_buy_amount if cfg.limit_buy_amount is not None else
+               sizing.resting_buy_amount(min_value, mid, cfg.buy_price_offset, step, rule.min_order_size))
+    # Perpetual fees come out of the margin wallet, not the coin bought, and a
+    # perpetual sell pays no TDS: it closes a position rather than sells a coin.
+    fill = (cfg.limit_sell_amount if cfg.limit_sell_amount is not None else
+            sizing.fill_amount(min_value, best_bid, step, rule.min_order_size,
+                               Decimal("0") if perp else buy_fee))
+    sell_tax = Decimal("0") if perp else sizing.SELL_TAX_BY_QUOTE.get(quote, Decimal("0"))
+    cost = sizing.round_trip_cost(fill, asks, bids, buy_fee, sell_fee, sell_tax)
+    resting_price = mid * Decimal(str(cfg.buy_price_offset))
+    if perp:
+        collateral = connector.get_buy_collateral_token(trading_pair)
+        needed = sizing.margin_needed(resting, resting_price, fill, best_ask, cfg.leverage)
+        available, held = connector.get_available_balance(collateral), Decimal("0")
+    else:
+        collateral = quote
+        needed = sizing.quote_needed(resting, resting_price, fill, best_ask)
+        available, held = connector.get_available_balance(quote), connector.get_available_balance(base)
+    estimate = sizing.PairEstimate(
+        trading_pair=trading_pair,
+        min_order_value=min_value,
+        min_value_source=source,
+        resting_amount=resting,
+        fill_amount=fill,
+        best_bid=best_bid,
+        best_ask=best_ask,
+        round_trip_cost=cost,
+        # Perpetuals: margin in the collateral token (the quote on CoinDCX).
+        quote_needed=needed,
+        quote_available=available,
+        base_available=held,
+    )
+    needs = (f"needs {needed:.2f} {collateral} margin at {cfg.leverage}x, has {available:.2f}" if perp else
+             f"needs {needed:.2f} {quote}, has {available:.2f}, holds {held} {base}")
+    _log.info(
+        f"[{name}]   {trading_pair}: min order {min_value} {quote} ({source}), size step {step}, "
+        f"fees buy {buy_fee} / sell {sell_fee}, bid {best_bid} ask {best_ask} "
+        f"(spread {estimate.spread_pct:.3f}%), fill {fill} {base} ≈ {fill * best_bid:.2f} {quote}, "
+        f"{'open + close' if perp else 'round trip'} ≈ "
+        f"{'too thin to price' if cost is None else f'{cost:.4f} {quote}'}, {needs}"
+    )
+    return estimate
+
+
+def _passed_over_reason(estimate: sizing.PairEstimate) -> str:
+    reasons = []
+    if estimate.holds_base:
+        reasons.append(f"the account holds {estimate.base_available} {estimate.base}, "
+                       f"so test 07 would sell some of it")
+    if not estimate.affordable:
+        reasons.append(f"balance too low (needs {estimate.quote_needed:.2f} {estimate.quote})")
+    return "; ".join(reasons)
+
+
+def _auto_configure(connector, cfg: ExchangeConfig, paid_run: bool = False) -> None:
+    """
+    Pick the trading pair (when there are candidates), size every order amount
+    .env leaves empty and estimate what one buy-and-sell costs. Raises
+    ValueError when that can't be done.
+    """
+    name = cfg.connector_name
+    pairs = cfg.pair_candidates or [cfg.trading_pair]
+    _log.info(f"[{name}] ══ AUTO SIZING ══ pairs={pairs}")
+    estimates = [e for e in (_estimate_pair(connector, cfg, p) for p in pairs) if e is not None]
+
+    amounts_needed = cfg.limit_buy_amount is None or cfg.limit_sell_amount is None
+    if not estimates:
+        if amounts_needed or cfg.pair_candidates:
+            raise ValueError(
+                f"could not size orders: no trading rule or order book for {pairs}. "
+                f"Set {cfg.key}_LIMIT_BUY_AMOUNT and {cfg.key}_LIMIT_SELL_AMOUNT in .env.")
+        _log.info(f"[{name}]   amounts come from .env; no cost estimate")
+        return
+
+    chosen = sizing.choose_pair(estimates) if cfg.pair_candidates else estimates[0]
+    if cfg.pair_candidates:
+        cheaper = [e for e in estimates if e is not chosen and e.round_trip_cost is not None
+                   and e.round_trip_cost < chosen.round_trip_cost]
+        _log.info(f"[{name}]   chosen pair: {chosen.trading_pair} "
+                  f"({'cheapest fill round trip the tests can use' if cheaper else 'cheapest fill round trip'}"
+                  f"{'' if chosen.affordable else ' — no candidate is affordable'})")
+        for other in cheaper:
+            _log.info(f"[{name}]   passed over cheaper {other.trading_pair}: {_passed_over_reason(other)}")
+    cfg.trading_pair = chosen.trading_pair
+    base, quote = chosen.trading_pair.split("-")
+
+    if chosen.min_order_value <= 0 and amounts_needed:
+        _log.warning(
+            f"[{name}]   the exchange publishes no minimum order value for {chosen.trading_pair}; "
+            f"amounts are its minimum size. If orders are rejected, set {cfg.key}_MIN_ORDER_VALUE.")
+    if not chosen.affordable:
+        what = f"margin at {cfg.leverage}x" if cfg.is_perpetual else ""
+        _log.warning(f"[{name}]   balance is short: tests need {chosen.quote_needed:.2f} {quote} {what}, "
+                     f"account has {chosen.quote_available:.2f}")
+    if chosen.holds_base:
+        _log.warning(f"[{name}]   the account holds {chosen.base_available} {base}: test 07 will skip its "
+                     f"buy and sell {chosen.fill_amount} {base} of it")
+
+    sources = {}
+    for attr, amount in (("limit_buy_amount", chosen.resting_amount),
+                         ("limit_sell_amount", chosen.fill_amount)):
+        if getattr(cfg, attr) is None:
+            setattr(cfg, attr, amount)
+            sources[attr] = "auto"
+            cfg.auto_sized = True
+        else:
+            sources[attr] = ".env"
+    perp = cfg.is_perpetual
+    resting_use = ("resting orders of tests 02-06 and 14-16, never filled" if perp else
+                   "resting buys of tests 02-06, never filled")
+    fill_use = ("opened and closed by tests 18 and 19, twice over by 21" if perp else
+                "bought and sold back by tests 07 and 10")
+    _log.info(f"[{name}]   LIMIT_BUY_AMOUNT  = {cfg.limit_buy_amount} {base} ({sources['limit_buy_amount']}; "
+              f"{resting_use})")
+    _log.info(f"[{name}]   LIMIT_SELL_AMOUNT = {cfg.limit_sell_amount} {base} ({sources['limit_sell_amount']}; "
+              f"{fill_use})")
+    _log.info(f"[{name}]   offsets: buy {cfg.buy_price_offset}  sell {cfg.sell_price_offset}  "
+              f"edit {cfg.edit_price_multiplier}" + (f"  leverage {cfg.leverage}x" if perp else ""))
+    cfg.fill_round_trip_cost = chosen.round_trip_cost
+    if chosen.round_trip_cost is None:
+        return
+    if perp:
+        _log.info(f"[{name}]   estimated cost: ≈ {chosen.round_trip_cost:.4f} {quote} per open + close, "
+                  f"≈ {4 * chosen.round_trip_cost:.4f} {quote} for tests 18 + 19 + 21 "
+                  + ("" if paid_run else "— not spent: this is a free run (they run only with --paid)"))
+    else:
+        _log.info(f"[{name}]   estimated cost: ≈ {chosen.round_trip_cost:.4f} {quote} per fill round trip, "
+                  f"≈ {2 * chosen.round_trip_cost:.4f} {quote} for tests 07 + 10 "
+                  + (f"(test 07 buys only when the account holds less than LIMIT_SELL_AMOUNT {base})"
+                     if paid_run else "— not spent: this is a free run (tests 07 and 10 run only with --paid)"))
+
+
+def _paid_round_trips(session, cfg: ExchangeConfig, module=None) -> List[str]:
+    """
+    Numbers of the tests in this run that buy and sell on this exchange, once per
+    buy-and-sell; only those in `module` when given (each test file opens its own
+    connector, so each prints its own cost line).
+    """
+    numbers: List[str] = []
+    for item in session.items:
+        marker = item.get_closest_marker("paid")
+        callspec = getattr(item, "callspec", None)
+        if marker is None or callspec is None or callspec.params.get("cx") is not cfg:
+            continue
+        if module is not None and getattr(item, "module", None) is not module:
+            continue
+        if item.get_closest_marker("skip") is not None:
+            continue
+        numbers += [item.originalname.split("_")[1]] * int(marker.kwargs.get("round_trips", 0))
+    return numbers
+
+
+def _paid_cost_message(cfg: ExchangeConfig, tests: List[str]) -> str:
+    """The line shown on the terminal before an exchange's first paid order."""
+    head = f"PAID [{cfg.connector_name}] {cfg.trading_pair}:"
+    if not tests:
+        return f"{head} no test in this run buys or sells, so nothing is spent."
+    base, quote = cfg.trading_pair.split("-")
+    numbers = ", ".join(dict.fromkeys(tests))  # a test making two shows once
+    plural = "s" if len(tests) > 1 else ""
+    if cfg.is_perpetual:
+        trades = (f"{len(tests)} open-and-close{plural} of a {cfg.limit_sell_amount} {base} position "
+                  f"at the market, {cfg.leverage}x leverage (test{'s' if len(set(tests)) > 1 else ''} "
+                  f"{numbers})")
+    else:
+        trades = (f"{len(tests)} buy-and-sell{plural} of {cfg.limit_sell_amount} {base} "
+                  f"at the market (test{plural} {numbers})")
+    if cfg.fill_round_trip_cost is None:
+        return f"{head} {trades}; the cost can't be estimated (no order book or trading rule to price it)."
+    total = len(tests) * cfg.fill_round_trip_cost
+    places = 4 if cfg.is_perpetual else 2  # perpetual costs are cents of USDT
+    each = f"≈ {cfg.fill_round_trip_cost:.{places}f} each: " if len(tests) > 1 else ""
+    if cfg.is_perpetual:
+        wallet = (f" ≈ {total * cfg.margin_rate:.2f} {cfg.margin_currency}"
+                  if cfg.margin_currency and cfg.margin_rate else "")
+        return (f"{head} {trades}. Estimated cost ≈ {total:.{places}f} {quote}{wallet} "
+                f"({each}spread + taker fee on both legs).")
+    tax = " + 1% TDS on the sell" if sizing.SELL_TAX_BY_QUOTE.get(quote) else ""
+    return (f"{head} {trades}. Estimated cost ≈ {total:.{places}f} {quote} "
+            f"({each}spread + fees{tax}).")
+
+
+def _show_on_terminal(config, text: str) -> None:
+    """Print a line on the terminal straight away, even while pytest captures output (no -s needed)."""
+    reporter = config.pluginmanager.getplugin("terminalreporter")
+    if reporter is None:
+        return
+    capture = config.pluginmanager.getplugin("capturemanager")
+    with capture.global_and_fixture_disabled() if capture is not None else contextlib.nullcontext():
+        reporter.ensure_newline()
+        reporter.write_line(text, yellow=True, bold=True)
+
+
 # ─── Fixtures ─────────────────────────────────────────────────────────────────
 
 _FIXTURE_PARAMS = CONFIGURED_EXCHANGES if CONFIGURED_EXCHANGES else [None]
@@ -920,10 +1442,55 @@ def _fixture_id(cfg: Optional[ExchangeConfig]) -> str:
     return cfg.connector_name if cfg else "no-exchanges-configured"
 
 
-@pytest_asyncio.fixture(scope="module", params=_FIXTURE_PARAMS, ids=_fixture_id)
-async def cx(request) -> ConnectorWrapper:
+async def _prepare_perpetual(connector, cfg: ExchangeConfig) -> None:
     """
-    Module-scoped fixture — one ConnectorWrapper per enabled exchange.
+    Perpetuals, before any test: refuse a pair the account already holds a
+    position on, set the leverage, and note the margin wallet's currency and rate.
+    Skips the exchange's tests (connector stopped) when the first two fail.
+    """
+    name, pair = cfg.connector_name, cfg.trading_pair
+    try:
+        await connector._update_positions()
+    except Exception as exc:
+        _log.warning(f"[{name}] could not read positions before the tests ({exc!r})")
+    held = [p for p in connector.account_positions.values() if p.trading_pair == pair and p.amount != 0]
+    if held:
+        await connector.stop_network()
+        pytest.skip(
+            f"[{name}] the account already holds a {held[0].position_side.name} {held[0].amount} {pair} "
+            f"position. The tests close only positions they open, and their safety net would close this "
+            f"one too: close it on the exchange first, or test another pair "
+            f"({cfg.key}_TRADING_PAIR / {cfg.key}_PAIR_CANDIDATES).")
+
+    # What set_leverage() schedules, awaited so no order goes out before it lands.
+    await connector._execute_set_leverage(pair, cfg.leverage)
+    if connector.get_leverage(pair) != cfg.leverage:
+        _, reason = await connector._set_trading_pair_leverage(pair, cfg.leverage)
+        await connector.stop_network()
+        pytest.skip(f"[{name}] could not set {cfg.leverage}x leverage on {pair}: {reason or 'no reason given'}. "
+                    f"Set {cfg.key}_LEVERAGE to a leverage the pair allows.")
+
+    quote = pair.split("-")[1]
+    wallet = getattr(connector, "margin_currency", None)
+    rate_fn = getattr(connector, "_margin_conversion_rate", None)
+    if wallet and wallet != quote and rate_fn is not None:
+        try:
+            rate = await rate_fn()
+        except Exception as exc:
+            rate = None
+            _log.warning(f"[{name}] could not price the {wallet} margin wallet ({exc!r})")
+        if rate:
+            cfg.margin_currency, cfg.margin_rate = wallet, Decimal(str(rate))
+    _log.info(f"[{name}] PERPETUAL: {pair} at {cfg.leverage}x leverage, position mode "
+              f"{connector.position_mode.name}, margin wallet {wallet or quote}"
+              + (f" (1 {quote} = {cfg.margin_rate} {wallet})" if cfg.margin_rate else ""))
+
+
+@contextlib.asynccontextmanager
+async def open_connector(request, cfg: ExchangeConfig):
+    """
+    One live connector session for a test module, yielding a ConnectorWrapper.
+    Each test file opens its own (test_perpetual_e2e.py reuses this).
 
     Lifecycle:
       1. Validates connector is registered in Hummingbot
@@ -931,15 +1498,16 @@ async def cx(request) -> ConnectorWrapper:
       3. Instantiates the connector and calls start_network()
       4. Waits for connector.ready (order book + user stream)
       5. Verifies authentication succeeded via balance data and status_dict
-      6. Yields ConnectorWrapper to all tests
-      7. Teardown: cancel open orders → cancel_all() → stop_network()
+      6. Picks the pair and sizes orders; perpetuals: checks positions, sets leverage
+      7. Yields ConnectorWrapper to all tests
+      8. Teardown: cancel open orders → cancel_all() → perpetuals: close any
+         position on the pair → stop_network()
     """
-    cfg: Optional[ExchangeConfig] = request.param
-    if cfg is None:
-        pytest.skip("No exchanges enabled. Copy .env.example → .env and set TEST_{NAME}=true")
-
+    cfg.reset_sizing()
+    pairs = cfg.pair_candidates or [cfg.trading_pair]
     _log.info(f"\n{'=' * 60}")
-    _log.info(f"FIXTURE SETUP: {cfg.connector_name}  pair={cfg.trading_pair}")
+    _log.info(f"FIXTURE SETUP: {cfg.connector_name}  "
+              f"{f'pair candidates={pairs}' if cfg.pair_candidates else f'pair={cfg.trading_pair}'}")
     _log.info(f"  order_wait={cfg.order_propagation_wait}s  cancel_wait={cfg.cancel_propagation_wait}s")
     _log.info(f"  credentials: {list(cfg.credentials.keys())}")
 
@@ -956,14 +1524,41 @@ async def cx(request) -> ConnectorWrapper:
             f"Add {cfg.key}_CRED_<param>=<value> entries to .env."
         )
 
+    # Amounts are in the base coin, which differs from candidate to candidate.
+    if cfg.pair_candidates and (cfg.limit_buy_amount is not None or cfg.limit_sell_amount is not None):
+        pytest.skip(
+            f"[{cfg.connector_name}] {cfg.key}_PAIR_CANDIDATES is set together with "
+            f"{cfg.key}_LIMIT_BUY_AMOUNT / _LIMIT_SELL_AMOUNT. Those amounts are in one pair's "
+            f"base coin, so leave them empty to size orders for whichever pair is chosen."
+        )
+
     conn_setting = all_settings[cfg.connector_name]
+    # With candidates, every one is subscribed so its book and rules can be
+    # compared; the tests then trade only the chosen pair.
     init_params = conn_setting.conn_init_parameters(
-        trading_pairs=[cfg.trading_pair],
+        trading_pairs=pairs,
         trading_required=True,
         api_keys=cfg.credentials,
     )
     connector_class = get_connector_class(cfg.connector_name)
     connector = connector_class(**init_params)
+
+    # A pair the exchange doesn't list would keep the connector from ever
+    # getting ready, so check the candidates first and name the bad ones.
+    if cfg.pair_candidates:
+        try:
+            listed = set(await connector.all_trading_pairs())
+        except Exception as exc:
+            listed = set()
+            _log.warning(f"[{cfg.connector_name}] could not list trading pairs ({exc!r})")
+        unlisted = [p for p in pairs if listed and p not in listed]
+        if unlisted:
+            pytest.skip(
+                f"[{cfg.connector_name}] {cfg.key}_PAIR_CANDIDATES has pairs "
+                f"{cfg.connector_name} doesn't list: {unlisted}. Remove them from .env."
+            )
+        if not listed:
+            _log.warning(f"[{cfg.connector_name}] pair list is empty; candidates not checked")
 
     await connector.start_network()
     _log.info(f"[{cfg.connector_name}] start_network() called")
@@ -1106,26 +1701,69 @@ async def cx(request) -> ConnectorWrapper:
             f"  3. If the account genuinely has zero assets, fund it before testing."
         )
 
-    wrapper = ConnectorWrapper(connector, cfg)
-    _log.info(f"[{cfg.connector_name}] Fixture ready — yielding to tests\n")
-    yield wrapper
+    paid_run = request.config.getoption("--paid")
+    try:
+        _auto_configure(connector, cfg, paid_run)
+    except ValueError as exc:
+        _log.error(f"[{cfg.connector_name}] AUTO SIZING FAILED: {exc}")
+        await connector.stop_network()
+        pytest.skip(f"[{cfg.connector_name}] Auto sizing failed: {exc}")
 
-    # ── Teardown ──────────────────────────────────────────────────────────────
-    _log.info(f"[{cfg.connector_name}] TEARDOWN starting")
+    if cfg.is_perpetual:
+        await _prepare_perpetual(connector, cfg)
+
+    # Before any order that costs money, say on the terminal what it will cost.
+    if paid_run:
+        message = _paid_cost_message(cfg, _paid_round_trips(request.session, cfg, request.module))
+        _log.info(f"[{cfg.connector_name}] {message}")
+        _show_on_terminal(request.config, message)
+
+    wrapper = ConnectorWrapper(connector, cfg)
+    if cfg.is_perpetual:
+        margin_token = collateral_token(wrapper, TradeType.BUY)
+        margin_start = connector.get_available_balance(margin_token)
+    _log.info(f"[{cfg.connector_name}] Fixture ready — yielding to tests\n")
     try:
-        cancelled = await cancel_all_open_orders(wrapper)
-        if cancelled:
-            _log.info(f"[{cfg.connector_name}] Teardown cancelled {cancelled} open order(s)")
-            await asyncio.sleep(2)
-    except Exception:
-        pass
-    try:
-        await connector.cancel_all(timeout_seconds=10)
-    except Exception:
-        pass
-    wrapper.remove_listeners()
-    await connector.stop_network()
-    _log.info(f"[{cfg.connector_name}] TEARDOWN complete\n{'=' * 60}\n")
+        yield wrapper
+    finally:
+        # ── Teardown ──────────────────────────────────────────────────────────
+        _log.info(f"[{cfg.connector_name}] TEARDOWN starting")
+        try:
+            cancelled = await cancel_all_open_orders(wrapper)
+            if cancelled:
+                _log.info(f"[{cfg.connector_name}] Teardown cancelled {cancelled} open order(s)")
+                await asyncio.sleep(2)
+        except Exception:
+            pass
+        try:
+            await connector.cancel_all(timeout_seconds=10)
+        except Exception:
+            pass
+        if cfg.is_perpetual:
+            try:
+                await asyncio.sleep(_MARGIN_SETTLE_DELAY)
+                if await flatten_position(wrapper, "teardown"):
+                    _log.info(f"[{cfg.connector_name}] Teardown: no position left on {cfg.trading_pair}")
+            except Exception as exc:
+                _log.error(f"[{cfg.connector_name}] Teardown could not check or close the position: {exc!r}. "
+                           f"CHECK {cfg.trading_pair} ON THE EXCHANGE.")
+            try:
+                await _wait_for_margin_back(wrapper, margin_token, margin_start)
+            except Exception as exc:
+                _log.warning(f"[{cfg.connector_name}] Teardown could not check the margin: {exc!r}")
+        wrapper.remove_listeners()
+        await connector.stop_network()
+        _log.info(f"[{cfg.connector_name}] TEARDOWN complete\n{'=' * 60}\n")
+
+
+@pytest_asyncio.fixture(scope="module", params=_FIXTURE_PARAMS, ids=_fixture_id)
+async def cx(request) -> ConnectorWrapper:
+    """Module-scoped fixture — one ConnectorWrapper per enabled exchange (see open_connector)."""
+    cfg: Optional[ExchangeConfig] = request.param
+    if cfg is None:
+        pytest.skip("No exchanges enabled. Copy .env.example → .env and set TEST_{NAME}=true")
+    async with open_connector(request, cfg) as wrapper:
+        yield wrapper
 
 
 # ─── Test suite ───────────────────────────────────────────────────────────────
@@ -1137,6 +1775,7 @@ class TestConnectorE2E:
 
     # ── 1. Order book ──────────────────────────────────────────────────────────
 
+    @pytest.mark.free
     async def test_01_orderbook_matches_in_memory(self, cx: ConnectorWrapper):
         cx.log_section("TEST_01: orderbook")
         cx.log_value("trading_pair", cx.cfg.trading_pair)
@@ -1205,6 +1844,7 @@ class TestConnectorE2E:
 
     # ── 2. Create order → fetch by id ─────────────────────────────────────────
 
+    @pytest.mark.free
     async def test_02_create_order_then_fetch_by_id(self, cx: ConnectorWrapper):
         cx.log_section("TEST_02: create_order")
 
@@ -1262,6 +1902,7 @@ class TestConnectorE2E:
 
     # ── 3. Active orders list contains the created order ──────────────────────
 
+    @pytest.mark.free
     async def test_03_active_orders_contain_created_order(self, cx: ConnectorWrapper):
         cx.log_section("TEST_03: active_orders")
 
@@ -1306,6 +1947,7 @@ class TestConnectorE2E:
 
     # ── 4. Cancel order → verify cancelled ────────────────────────────────────
 
+    @pytest.mark.free
     async def test_04_cancel_order_verify_cancelled(self, cx: ConnectorWrapper):
         cx.log_section("TEST_04: cancel_order")
 
@@ -1345,6 +1987,7 @@ class TestConnectorE2E:
 
     # ── 5. Cancel all orders ───────────────────────────────────────────────────
 
+    @pytest.mark.free
     async def test_05_cancel_all_orders(self, cx: ConnectorWrapper):
         cx.log_section("TEST_05: cancel_all")
 
@@ -1406,6 +2049,7 @@ class TestConnectorE2E:
 
     # ── 6. Edit order (cancel + re-create at different price) ─────────────────
 
+    @pytest.mark.free
     async def test_06_edit_order_price_changed(self, cx: ConnectorWrapper):
         cx.log_section("TEST_06: edit_order")
 
@@ -1484,6 +2128,8 @@ class TestConnectorE2E:
     # Phase 1: buy base token if needed. Phase 2: place/cancel sell, check balance.
     # Phase 3 (finally): sell back the base token to leave the account as found.
 
+    @pytest.mark.spot_only
+    @pytest.mark.paid(round_trips=1)
     async def test_07_balance_then_limit_sell_check_balance(self, cx: ConnectorWrapper):
         cx.log_section("TEST_07: balance_sell")
 
@@ -1684,7 +2330,7 @@ class TestConnectorE2E:
                         )
                         cx.log_value("cleanup_sell_id", cleanup_sell_id)
                         sold = await _poll_balance_decrease(
-                            cx, base_token, avail_cleanup, timeout=30
+                            cx, base_token, avail_cleanup, amount_to_sell, timeout=30
                         )
                         cx.log_check("cleanup_sell_filled", actual=sold, expected=True)
                         if sold:
@@ -1702,6 +2348,8 @@ class TestConnectorE2E:
 
     # ── 8. Trade fills — validate OrderFilledEvent structure ──────────────────
 
+    @pytest.mark.spot_only
+    @pytest.mark.paid
     async def test_08_fetch_trades_match_in_memory(self, cx: ConnectorWrapper):
         cx.log_section("TEST_08: trade_fills")
 
@@ -1776,6 +2424,7 @@ class TestConnectorE2E:
 
     # ── 9. Last-trade-price cache — public trade stream not used elsewhere ────
 
+    @pytest.mark.free
     async def test_09_last_trade_price_cache_matches_rest(self, cx: ConnectorWrapper):
         cx.log_section("TEST_09: last_trade_cache")
 
@@ -1806,6 +2455,8 @@ class TestConnectorE2E:
     # The quote token is used because it is non-zero (newly-bought base tokens can
     # have unreliable WS updates on some venues).
 
+    @pytest.mark.spot_only
+    @pytest.mark.paid(round_trips=1)
     async def test_10_websocket_balance_update_isolated(self, cx: ConnectorWrapper):
         cx.log_section("TEST_10: ws_balance")
         base, quote = cx.cfg.trading_pair.split("-")
@@ -1813,10 +2464,14 @@ class TestConnectorE2E:
         _, asks = get_orderbook_snapshot(cx)
         assert asks, f"Ask side empty for {cx.cfg.trading_pair} — cannot place taker buy"
         taker_price = round(Decimal(str(asks[0].price)) * Decimal("1.01"), 8)
-        est_cost = cx.cfg.limit_buy_amount * Decimal(str(asks[0].price))
+        # Like test 07, this fills and sells back, so it uses the fill amount:
+        # sized so the sell-back at bid - 1% still clears the exchange minimum.
+        fill_amount = cx.cfg.limit_sell_amount
+        cx.log_value("ws_fill_amount", fill_amount)
+        est_cost = fill_amount * Decimal(str(asks[0].price))
 
         # REST-accurate baseline for the (non-zero) quote balance.
-        await assert_sufficient_balance(cx, TradeType.BUY, cx.cfg.limit_buy_amount, taker_price)
+        await assert_sufficient_balance(cx, TradeType.BUY, fill_amount, taker_price)
         baseline_quote = cx.connector.get_available_balance(quote)
         cx.log_value("ws_baseline_quote", f"{baseline_quote} {quote}")
         cx.log_value("ws_taker_price", taker_price)
@@ -1825,7 +2480,7 @@ class TestConnectorE2E:
         buy_id: Optional[str] = None
         try:
             buy_id = cx.connector.buy(
-                cx.cfg.trading_pair, cx.cfg.limit_buy_amount, OrderType.LIMIT, taker_price,
+                cx.cfg.trading_pair, fill_amount, OrderType.LIMIT, taker_price,
             )
             cx.log_value("ws_taker_buy_id", buy_id)
 
@@ -1901,7 +2556,7 @@ class TestConnectorE2E:
                     pass
             # Sell back any base token acquired so the account is left as found.
             avail_base = cx.connector.get_available_balance(base)
-            amount_back = min(avail_base, cx.cfg.limit_buy_amount)
+            amount_back = min(avail_base, fill_amount)
             if amount_back > Decimal("0"):
                 bids, _ = get_orderbook_snapshot(cx)
                 if bids:
@@ -1909,7 +2564,7 @@ class TestConnectorE2E:
                     back_id = cx.connector.sell(
                         cx.cfg.trading_pair, amount_back, OrderType.LIMIT, sell_price,
                     )
-                    sold = await _poll_balance_decrease(cx, base, avail_base, timeout=30)
+                    sold = await _poll_balance_decrease(cx, base, avail_base, amount_back, timeout=30)
                     if sold:
                         cx.log(f"WS-probe cleanup: {base} sold back to {quote}.")
                     else:

@@ -189,12 +189,12 @@ class DeltaPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         info = await self._request_complete_funding_info(trading_pair)
         mark = Decimal(str(info.get("mark_price", info.get("close", "0")) or "0"))
         index = Decimal(str(info.get("spot_price", info.get("close", "0")) or "0"))
-        next_ts = self._parse_ts(info.get("next_funding_realization") or info.get("funding_time")) or int(self._time())
+        next_ts = self._parse_ts(info.get("next_funding_realization") or info.get("funding_time"))
         return FundingInfo(
             trading_pair=trading_pair,
             index_price=index,
             mark_price=mark,
-            next_funding_utc_timestamp=int(next_ts),
+            next_funding_utc_timestamp=int(next_ts or self._connector.next_funding_time(trading_pair)),
             rate=self._rate_from_percent(info.get("funding_rate")) or Decimal("0"),
         )
 

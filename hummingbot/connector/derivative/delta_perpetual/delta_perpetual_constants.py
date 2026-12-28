@@ -50,6 +50,7 @@ FILLS_PAGE_SIZE = 50
 MAX_FILL_PAGES = 10
 FUNDING_TRANSACTION_TYPE = "funding"
 FUNDING_LOOKBACK_SECONDS = 9 * 60 * 60
+DEFAULT_FUNDING_INTERVAL = 8 * 60 * 60  # seconds, for a product that doesn't state its own
 
 # ── WebSocket channels ─────────────────────────────────────────────────────────
 WS_AUTH_TYPE = "key-auth"

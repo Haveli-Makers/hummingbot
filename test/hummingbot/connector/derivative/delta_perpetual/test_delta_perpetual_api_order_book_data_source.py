@@ -129,6 +129,16 @@ class DeltaPerpetualOrderBookDataSourceTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(Decimal("50000"), info.index_price)
         self.assertEqual(Decimal("0.0001"), info.rate)
 
+    async def test_get_funding_info_works_out_the_next_funding_time_the_ticker_leaves_out(self):
+        self.connector.next_funding_time = MagicMock(return_value=1700006400)
+        self.data_source._request_complete_funding_info = AsyncMock(return_value={
+            "mark_price": "50010", "spot_price": "50000", "funding_rate": "0.01"})
+
+        info = await self.data_source.get_funding_info(self.trading_pair)
+
+        self.assertEqual(1700006400, info.next_funding_utc_timestamp)
+        self.connector.next_funding_time.assert_called_once_with(self.trading_pair)
+
     async def test_funding_rate_message(self):
         queue = asyncio.Queue()
         await self.data_source._parse_funding_info_message({

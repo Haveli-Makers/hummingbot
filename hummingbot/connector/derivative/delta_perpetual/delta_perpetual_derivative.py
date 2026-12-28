@@ -66,6 +66,9 @@ class DeltaPerpetualDerivative(PerpetualDerivativePyBase):
         self._product_id_by_symbol: Dict[str, int] = {}
         # Keyed by pair so order books can convert contract sizes before trading rules load.
         self._contract_value_by_pair: Dict[str, Decimal] = {}
+        self._funding_interval_by_pair: Dict[str, int] = {}
+        # The leverage Delta has set per pair, once known: its positions don't carry one (see _leverage_for_position).
+        self._leverage_by_pair: Dict[str, Decimal] = {}
         self._authenticator: Optional[DeltaPerpetualAuth] = None
         # Fills announced on the private stream per order, until REST has recorded them.
         self._ws_fill_counts: Dict[str, int] = defaultdict(int)
@@ -235,6 +238,7 @@ class DeltaPerpetualDerivative(PerpetualDerivativePyBase):
         mapping = bidict()
         self._product_id_by_symbol = {}
         self._contract_value_by_pair = {}
+        self._funding_interval_by_pair = {}
         for product in _result(exchange_info) or []:
             try:
                 if not isinstance(product, dict):
@@ -252,6 +256,8 @@ class DeltaPerpetualDerivative(PerpetualDerivativePyBase):
                 mapping[symbol] = hb_pair
                 self._product_id_by_symbol[symbol] = int(product.get("id"))
                 self._contract_value_by_pair[hb_pair] = Decimal(str(product.get("contract_value", "1")))
+                self._funding_interval_by_pair[hb_pair] = int(
+                    (product.get("product_specs") or {}).get("rate_exchange_interval") or 0)
             except Exception as exc:
                 self.logger().debug(f"Error parsing Delta product '{product}': {exc}")
         self._set_trading_pair_symbol_map(mapping)
@@ -553,7 +559,7 @@ class DeltaPerpetualDerivative(PerpetualDerivativePyBase):
                 size,
                 entry_price=Decimal(str(position.get("entry_price") or "0")),
                 unrealized_pnl=Decimal(str(position.get("unrealized_pnl") or "0")),
-                leverage=Decimal(str(position.get("leverage") or "1")),
+                leverage=Decimal(str(position.get("leverage") or await self._leverage_for_position(hb_pair))),
             ))
         # Delta stops listing a position once it is closed.
         for pos_key in set(self.account_positions) - open_keys:
@@ -571,13 +577,13 @@ class DeltaPerpetualDerivative(PerpetualDerivativePyBase):
             if entry.get("action") == "delete" or size == 0:
                 self._perpetual_trading.remove_position(pos_key)
                 continue
-            # The stream has no PnL or leverage; keep the last polled values.
+            # The stream has no PnL; keep the last polled one.
             self._set_position_from_contracts(
                 hb_pair,
                 size,
                 entry_price=Decimal(str(entry.get("entry_price") or "0")),
                 unrealized_pnl=current.unrealized_pnl if current is not None else Decimal("0"),
-                leverage=current.leverage if current is not None else Decimal(self.get_leverage(hb_pair)),
+                leverage=await self._leverage_for_position(hb_pair),
             )
 
     def _set_position_from_contracts(self, hb_pair: str, size: Decimal, entry_price: Decimal,
@@ -616,9 +622,37 @@ class DeltaPerpetualDerivative(PerpetualDerivativePyBase):
                 limit_id=CONSTANTS.SET_LEVERAGE_PATH_URL,
             )
             _result(response)  # raises on failure envelope
+            self._leverage_by_pair[trading_pair] = Decimal(leverage)
             return True, ""
         except Exception as exc:
             return False, str(exc)
+
+    async def _leverage_for_position(self, trading_pair: str) -> Decimal:
+        """
+        The leverage set for the pair on Delta: what this connector set, else (e.g. a position held since before a
+        restart) read from Delta once. The configured leverage stands in while it can't be read.
+        """
+        if trading_pair not in self._leverage_by_pair:
+            try:
+                product_id = await self._product_id_for_pair(trading_pair)
+                response = await self._api_get(
+                    path_url=CONSTANTS.SET_LEVERAGE_PATH_URL.format(product_id=product_id),
+                    is_auth_required=True,
+                    limit_id=CONSTANTS.SET_LEVERAGE_PATH_URL,
+                )
+                self._leverage_by_pair[trading_pair] = Decimal(str(_result(response)["leverage"]))
+            except Exception as exc:
+                self.logger().debug(f"Could not read the leverage of {trading_pair} from Delta: {exc}")
+                return Decimal(self.get_leverage(trading_pair))
+        return self._leverage_by_pair[trading_pair]
+
+    def next_funding_time(self, trading_pair: str) -> int:
+        """
+        When funding is next exchanged, in seconds. Delta's REST ticker doesn't say, and the funding_rate stream only
+        does with its first message (up to 90 s after connecting). Funding falls on whole intervals since 00:00 UTC.
+        """
+        interval = self._funding_interval_by_pair.get(trading_pair) or CONSTANTS.DEFAULT_FUNDING_INTERVAL
+        return (int(self._time()) // interval + 1) * interval
 
     async def _fetch_last_fee_payment(self, trading_pair: str) -> Tuple[float, Decimal, Decimal]:
         # Funding payments are "funding" wallet transactions; they have no rate, so report the current one.

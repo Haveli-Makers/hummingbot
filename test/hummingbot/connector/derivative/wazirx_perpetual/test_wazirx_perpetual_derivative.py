@@ -1,7 +1,7 @@
 import asyncio
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from hummingbot.connector.derivative.position import Position
 from hummingbot.connector.derivative.wazirx_perpetual import wazirx_perpetual_constants as CONSTANTS
@@ -337,6 +337,58 @@ class WazirxPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
                 order_id="haveliBBIR10", trading_pair=self.trading_pair, amount=Decimal("0.01"),
                 trade_type=TradeType.BUY, order_type=OrderType.LIMIT, price=Decimal("5700000"),
                 position_action=PositionAction.OPEN)
+
+    def _place_together(self, count):
+        """Ask for `count` orders at the same moment, as a strategy quoting several levels does."""
+        return [asyncio.create_task(self.exchange._place_order(
+            order_id=f"haveliBBIR{n}", trading_pair=self.trading_pair, amount=Decimal("0.01"),
+            trade_type=TradeType.BUY, order_type=OrderType.LIMIT, price=Decimal("5700000"),
+            position_action=PositionAction.OPEN)) for n in range(count)]
+
+    async def test_orders_placed_together_are_sent_one_at_a_time(self):
+        # WazirX accepts one of several simultaneous creates and answers the others 409 / 3504.
+        in_flight, sent = 0, []
+
+        async def one_at_a_time(**kwargs):
+            nonlocal in_flight
+            if in_flight:
+                raise IOError('HTTP status is 409. Error: {"message":"We couldn\'t confirm this request.","code":3504}')
+            in_flight += 1
+            sent.append(kwargs["data"]["requestId"])
+            await asyncio.sleep(0.01)
+            in_flight -= 1
+            return _order_payload(id=len(sent))
+
+        self.exchange._api_post = one_at_a_time
+        results = await asyncio.gather(*self._place_together(4))
+
+        self.assertEqual(["1", "2", "3", "4"], [exchange_order_id for exchange_order_id, _ in results])
+        self.assertEqual([f"haveliBBIR{n}" for n in range(4)], sent)
+
+    async def test_a_failed_create_does_not_hold_back_the_next_one(self):
+        self.exchange._api_post = AsyncMock(side_effect=[
+            IOError('HTTP status is 400. Error: {"code":3204,"message":"No balance."}'), _order_payload(id=2)])
+        failed, placed = await asyncio.gather(*self._place_together(2), return_exceptions=True)
+        self.assertIsInstance(failed, IOError)
+        self.assertEqual("2", placed[0])
+        self.assertFalse(self.exchange._create_order_lock.locked())
+
+    async def test_a_hanging_create_holds_back_the_others_only_briefly(self):
+        answer = asyncio.Event()
+
+        async def first_one_hangs(**kwargs):
+            if kwargs["data"]["requestId"] == "haveliBBIR0":
+                await answer.wait()
+            return _order_payload()
+
+        self.exchange._api_post = first_one_hangs
+        with patch.object(CONSTANTS, "CREATE_ORDER_MAX_HOLD", 0.05):
+            hanging, *others = self._place_together(3)
+            await asyncio.wait_for(asyncio.gather(*others), timeout=2)
+            self.assertFalse(hanging.done())
+            answer.set()
+            await hanging  # its late reply must not release a turn that is no longer its own
+        self.assertFalse(self.exchange._create_order_lock.locked())
 
     # ---- cancel / status -----------------------------------------------------------
 

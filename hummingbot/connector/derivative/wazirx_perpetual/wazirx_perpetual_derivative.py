@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import re
 import time
 from decimal import Decimal
@@ -63,6 +64,9 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
       alphanumeric ``requestId`` and echoes it as ``c`` on the order stream, so
       orders are matched by client id from the first frame; a create whose
       outcome is unknown (5xx, timeout) is looked up by it instead of failing.
+    * **Orders are created one at a time.** Of several creates arriving together
+      WazirX accepts one and rejects the rest (HTTP 409, code 3504), so each waits
+      for the reply to the one before it.
     * **Cancel acknowledgements are not trusted** as terminal: a cancel moves the
       order to PENDING_CANCEL and the order stream or the REST poll settles it,
       so a fill racing the cancel is not lost.
@@ -95,6 +99,8 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
         self._conversion_rates: Dict[str, Decimal] = {}
         # Open position id per trading pair; a CLOSE order must name it.
         self._position_ids: Dict[str, int] = {}
+        # Held while a create request awaits its reply (see _create_order_turn).
+        self._create_order_lock = asyncio.Lock()
         self._derived_balance_logged = False
         # When the clock was last resynced, successfully or not (see _update_time_synchronizer).
         self._last_time_sync_attempt: float = 0.0
@@ -406,12 +412,13 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
             data["leverage"] = self._order_leverage(trading_pair)
 
         try:
-            response = await self._api_post(
-                path_url=CONSTANTS.ORDER_PATH_URL,
-                data=data,
-                is_auth_required=True,
-                limit_id=CONSTANTS.CREATE_ORDER_LIMIT_ID,
-            )
+            async with self._create_order_turn():
+                response = await self._api_post(
+                    path_url=CONSTANTS.ORDER_PATH_URL,
+                    data=data,
+                    is_auth_required=True,
+                    limit_id=CONSTANTS.CREATE_ORDER_LIMIT_ID,
+                )
         except asyncio.CancelledError:
             raise
         except Exception as request_error:
@@ -432,6 +439,29 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
         created = response.get("createdTime")
         transact_time = float(created) * 1e-3 if created else self._time_synchronizer.time()
         return exchange_order_id, transact_time
+
+    @contextlib.asynccontextmanager
+    async def _create_order_turn(self):
+        """
+        Queues create requests, first come first served: each is sent once the one
+        before it was answered, or after ``CREATE_ORDER_MAX_HOLD`` seconds without
+        an answer.
+        """
+        await self._create_order_lock.acquire()
+        holding = True
+
+        def let_the_next_one_go():
+            nonlocal holding
+            if holding:
+                holding = False
+                self._create_order_lock.release()
+
+        timer = asyncio.get_running_loop().call_later(CONSTANTS.CREATE_ORDER_MAX_HOLD, let_the_next_one_go)
+        try:
+            yield
+        finally:
+            timer.cancel()
+            let_the_next_one_go()
 
     def _order_leverage(self, trading_pair: str) -> int:
         """

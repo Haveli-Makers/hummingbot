@@ -344,6 +344,62 @@ class DeltaPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(Decimal("0.005"), pos.amount)  # 5 contracts * 0.001
         self.assertEqual(Decimal("10"), pos.leverage)
 
+    def _positions_without_leverage(self, leverage_reply):
+        """Delta's real replies: positions carry no leverage; the contract's own endpoint does."""
+        calls = []
+
+        async def api_get(path_url, **kwargs):
+            calls.append(path_url)
+            if path_url == CONSTANTS.POSITIONS_MARGINED_PATH_URL:
+                return _wrap([{"product_symbol": self.symbol, "size": 5, "entry_price": "50000", "margin": "50.1"}])
+            if isinstance(leverage_reply, Exception):
+                raise leverage_reply
+            return _wrap(leverage_reply)
+
+        self.connector._api_get = api_get
+        return calls
+
+    async def test_position_leverage_is_read_from_delta_once_when_not_set_here(self):
+        self._bootstrap_symbol_map()
+        calls = self._positions_without_leverage({"leverage": "25", "order_margin": "0", "product_id": 27})
+
+        await self.connector._update_positions()
+        await self.connector._update_positions()
+
+        self.assertEqual(Decimal("25"), self.connector.account_positions[self.trading_pair].leverage)
+        self.assertEqual(1, calls.count("/v2/products/27/orders/leverage"))
+
+    async def test_position_leverage_is_the_one_set_by_the_connector(self):
+        self._bootstrap_symbol_map()
+        calls = self._positions_without_leverage({"leverage": "25"})
+        self.connector._api_post = AsyncMock(return_value=_wrap({"leverage": 5}))
+        await self.connector._set_trading_pair_leverage(self.trading_pair, 5)
+
+        await self.connector._process_position_event(
+            {"symbol": self.symbol, "action": "create", "size": 5, "entry_price": "50000"})
+        self.assertEqual(Decimal("5"), self.connector.account_positions[self.trading_pair].leverage)
+        await self.connector._update_positions()
+        self.assertEqual(Decimal("5"), self.connector.account_positions[self.trading_pair].leverage)
+        self.assertNotIn("/v2/products/27/orders/leverage", calls)
+
+        # A refused change keeps the leverage in force.
+        self.connector._api_post = AsyncMock(side_effect=IOError("max_leverage_exceeded"))
+        await self.connector._set_trading_pair_leverage(self.trading_pair, 1000)
+        await self.connector._update_positions()
+        self.assertEqual(Decimal("5"), self.connector.account_positions[self.trading_pair].leverage)
+
+    async def test_position_is_kept_when_its_leverage_cannot_be_read(self):
+        self._bootstrap_symbol_map()
+        self.connector._perpetual_trading.set_leverage(self.trading_pair, 3)
+        self._positions_without_leverage(IOError("HTTP status is 502"))
+
+        await self.connector._update_positions()
+        self.assertEqual(Decimal("3"), self.connector.account_positions[self.trading_pair].leverage)
+
+        self._positions_without_leverage({"leverage": "25"})  # read again at the next poll
+        await self.connector._update_positions()
+        self.assertEqual(Decimal("25"), self.connector.account_positions[self.trading_pair].leverage)
+
     async def test_update_positions_zero_removes(self):
         self._bootstrap_symbol_map()
         self.connector._api_get = AsyncMock(
@@ -357,7 +413,7 @@ class DeltaPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
         self._bootstrap_symbol_map()
         captured = {}
         self.connector._api_get = AsyncMock(
-            side_effect=lambda path_url, **kw: captured.update(path=path_url) or _wrap([
+            side_effect=lambda path_url, **kw: captured.setdefault("path", path_url) and _wrap([
                 {"product_id": 27, "size": -3, "entry_price": "50000"}
             ])
         )
@@ -375,6 +431,21 @@ class DeltaPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(self.symbol, self.connector._symbol_for_product_id(27))
         self.assertIsNone(self.connector._symbol_for_product_id(999999))
         self.assertIsNone(self.connector._symbol_for_product_id(None))
+
+    def test_next_funding_time_is_the_next_whole_interval(self):
+        product = _product()
+        for specs, now, expected in (
+            ({"rate_exchange_interval": 28800}, "2026-12-28 07:59:59", "2026-12-28 08:00:00"),
+            ({"rate_exchange_interval": 28800}, "2026-12-28 08:00:00", "2026-12-28 16:00:00"),
+            ({"rate_exchange_interval": 3600}, "2026-12-28 07:10:00", "2026-12-28 08:00:00"),
+            (None, "2026-12-28 23:00:00", "2026-12-29 00:00:00"),  # no interval given: 8 hours
+        ):
+            with self.subTest(specs=specs, now=now):
+                product["product_specs"] = specs
+                self.connector._initialize_trading_pair_symbols_from_exchange_info(_wrap([product]))
+                now, expected = (datetime.fromisoformat(t).replace(tzinfo=timezone.utc).timestamp() for t in (now, expected))
+                with patch.object(self.connector, "_time", return_value=now + 0.5):
+                    self.assertEqual(expected, self.connector.next_funding_time(self.trading_pair))
 
     async def test_set_leverage(self):
         self._bootstrap_symbol_map()
@@ -524,7 +595,7 @@ class DeltaPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
         self.connector._api_get = AsyncMock(return_value=_wrap([{
             "product_symbol": self.symbol, "size": 5, "entry_price": "50000", "unrealized_pnl": "12.5"}]))
         await self.connector._update_positions()
-        self.assertEqual({"contract_types": "perpetual_futures"}, self.connector._api_get.call_args.kwargs["params"])
+        self.assertEqual({"contract_types": "perpetual_futures"}, self.connector._api_get.call_args_list[0].kwargs["params"])
         self.assertEqual(Decimal("12.5"), self.connector.account_positions[self.trading_pair].unrealized_pnl)
 
         self.connector._api_get = AsyncMock(return_value=_wrap([]))
@@ -534,6 +605,7 @@ class DeltaPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
 
     async def test_position_stream_creates_and_deletes(self):
         self._bootstrap_symbol_map()
+        self.connector._api_get = AsyncMock(return_value=_wrap({"leverage": "10"}))
 
         await self.connector._process_position_event({"type": "positions", "action": "create", "symbol": self.symbol,
                                                       "size": -3, "entry_price": "50000"})

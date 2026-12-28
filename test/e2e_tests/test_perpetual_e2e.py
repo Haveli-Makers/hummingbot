@@ -56,6 +56,8 @@ from test.e2e_tests.test_connector_e2e import (
     position_on_pair,
     refresh_balances,
     refresh_positions,
+    refresh_positions_until,
+    refresh_settled_positions,
     verify_personal_trades_cache,
     wait_for_order_open,
     wait_until_not_active,
@@ -85,6 +87,10 @@ _POSITION_STREAM_WAIT = 15
 # A wallet in another currency is priced at a rate that moves: allow more.
 _PNL_TOLERANCE = Decimal("0.0005")
 _PNL_TOLERANCE_CONVERTED = Decimal("0.003")
+# The least it allows, by wallet token. None in USD: Delta's wallet has 8 decimals, and its
+# smallest positions pay less than 0.02 in fees, so missing fees would pass.
+_PNL_TOLERANCE_FLOOR = {"USD": Decimal("0")}
+_DEFAULT_PNL_TOLERANCE_FLOOR = Decimal("0.02")
 # Test 12's leverage that every exchange must refuse.
 _ABSURD_LEVERAGE = 1000
 
@@ -255,7 +261,7 @@ async def _resting_order_locks_margin(cx: ConnectorWrapper, side: TradeType) -> 
             f"[{cx.cfg.connector_name}] {still_locked:.6f} {token} of the cancelled order's margin was not "
             f"given back within {waited:.0f} s.")
 
-        await refresh_positions(cx)
+        await refresh_settled_positions(cx)
         cx.log_check("no_position_after_cancel", actual=position_on_pair(cx), expected=None)
         assert position_on_pair(cx) is None, "the resting order opened a position: it must have filled"
     finally:
@@ -293,8 +299,7 @@ async def _open_and_close(cx: ConnectorWrapper, side: TradeType, label: str) -> 
         cx.log_check("position_via_user_stream", actual=f"{streamed} after {waited:.1f}s",
                      expected=f"True within {_POSITION_STREAM_WAIT}s")
 
-        await refresh_positions(cx)
-        position = position_on_pair(cx)
+        position = await refresh_positions_until(cx, opened)
         cx.log_value("position_from_REST", position)
         assert position is not None, f"[{name}] REST shows no {cx.cfg.trading_pair} position after the fill"
         cx.log_check("position_side", actual=position.position_side.name, expected=position_side.name)
@@ -322,7 +327,7 @@ async def _open_and_close(cx: ConnectorWrapper, side: TradeType, label: str) -> 
         assert closed >= opened, f"[{name}] the close did not fill: {_why_not_filled(cx, close_id)}"
         cx.filled_orders.append((close_order, PositionAction.CLOSE))
 
-        await refresh_positions(cx)
+        await refresh_positions_until(cx, Decimal("0"))
         cx.log_check("position_after_close", actual=position_on_pair(cx), expected=None)
         assert position_on_pair(cx) is None, f"[{name}] the position is still open after the close"
 
@@ -333,7 +338,7 @@ async def _open_and_close(cx: ConnectorWrapper, side: TradeType, label: str) -> 
         pnl = gross - fees
         notional = opened * open_average
         share = _PNL_TOLERANCE_CONVERTED if cx.cfg.margin_currency else _PNL_TOLERANCE
-        tolerance = max(Decimal("0.02"), notional * share)
+        tolerance = max(_PNL_TOLERANCE_FLOOR.get(token, _DEFAULT_PNL_TOLERANCE_FLOOR), notional * share)
         # The exchange gives the position's margin back late (CoinDCX): wait for it.
         start = time.monotonic()
         while True:
@@ -347,7 +352,7 @@ async def _open_and_close(cx: ConnectorWrapper, side: TradeType, label: str) -> 
         cx.log_value("fills", f"open avg {open_average:.8f}, close avg {close_average:.8f}, "
                               f"gross {gross:.6f}, fees {fees:.6f} {token}")
         cx.log_check("wallet_change_vs_realised_pnl", actual=f"{change:.6f} {token}",
-                     expected=f"{pnl:.6f} ± {tolerance:.4f}",
+                     expected=f"{pnl:.6f} ± {tolerance:.6f}",
                      note=f"off by {change - pnl:.6f}, after {waited:.0f}s")
         assert abs(change - pnl) <= tolerance, (
             f"[{name}] the wallet moved by {change:.6f} {token}, but the fills make a PnL of {pnl:.6f} "
@@ -555,7 +560,7 @@ class TestPerpetualE2E:
             assert not market_fills, "a close-only market order filled with no position to close"
 
             await asyncio.sleep(_MARGIN_SETTLE_DELAY)
-            await refresh_positions(cx)
+            await refresh_settled_positions(cx)
             cx.log_check("position after both orders", actual=position_on_pair(cx), expected=None)
             assert position_on_pair(cx) is None, "a close-only order opened a position"
         finally:
@@ -657,8 +662,7 @@ class TestPerpetualE2E:
             opened = _filled(await _wait_for_fill(cx, order_ids[0], total))
             cx.log_check("open_filled", actual=opened, expected=total)
             assert opened >= total, f"[{name}] the opening buy did not fill: {_why_not_filled(cx, order_ids[0])}"
-            await refresh_positions(cx)
-            position = position_on_pair(cx)
+            position = await refresh_positions_until(cx, opened)
             cx.log_check("position after open", actual=position and position.amount, expected=opened)
             assert position is not None and position.amount == opened
 
@@ -672,8 +676,7 @@ class TestPerpetualE2E:
             cached = position_on_pair(cx)
             cx.log_check("reduced position via user stream", actual=cached and cached.amount,
                          expected=opened - closed, note=f"{'arrived' if streamed else 'NOT seen'} after {waited:.1f}s")
-            await refresh_positions(cx)
-            position = position_on_pair(cx)
+            position = await refresh_positions_until(cx, opened - closed)
             cx.log_check("position after closing part", actual=position and position.amount,
                          expected=opened - closed)
             assert position is not None and position.position_side == PositionSide.LONG
@@ -685,7 +688,7 @@ class TestPerpetualE2E:
                                          PositionAction.CLOSE))
             closed = _filled(await _wait_for_fill(cx, order_ids[2], rest_of_it))
             assert closed >= rest_of_it, f"[{name}] the final close did not fill: {_why_not_filled(cx, order_ids[2])}"
-            await refresh_positions(cx)
+            await refresh_positions_until(cx, Decimal("0"))
             cx.log_check("position after closing the rest", actual=position_on_pair(cx), expected=None)
             assert position_on_pair(cx) is None
             cx.log_pass("TEST_21")

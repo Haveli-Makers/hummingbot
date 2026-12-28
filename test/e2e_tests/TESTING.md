@@ -13,8 +13,8 @@ trade history).
 > `--paid`, which prints each exchange's estimated cost before its first paid order.
 > See [Running the Tests](#running-the-tests).
 >
-> **Perpetual (futures) exchanges** (`coindcx_perpetual`, `wazirx_perpetual`) run the free tests 01–06
-> and 09 too, plus their own tests 11–21 in `test_perpetual_e2e.py`: funding, leverage,
+> **Perpetual (futures) exchanges** (`coindcx_perpetual`, `wazirx_perpetual`,
+> `delta_perpetual`) run the free tests 01–06 and 09 too, plus their own tests 11–21 in `test_perpetual_e2e.py`: funding, leverage,
 > margin and positions. See [Perpetual Tests (11–21)](#perpetual-tests-1121).
 
 ---
@@ -230,6 +230,33 @@ What differs from CoinDCX:
 * **One request per second per endpoint** (code 2136 above that), so checks that re-read orders,
   positions or balances take a little longer.
 
+### 8. Delta Exchange India Perpetual (futures)
+
+`.env.example` has a `DELTA_PERPETUAL` block. It needs an API key with the trading permission and a
+few dollars in the USD wallet, with the account in **isolated** margin mode: tests 12, 14, 15 and 18
+expect an order's margin to be its value ÷ leverage.
+
+| Setting | What it does |
+|---|---|
+| `DELTA_PERPETUAL_PAIR_CANDIDATES=XRP-USD,DOGE-USD,SOL-USD` | Orders are whole contracts, so the smallest order is one contract, and its size differs from pair to pair. The cheapest to open and close is tested. Left out: BTC-USD, whose contract is the largest (test 05 holds three), and ETH-USD, whose price band is only ±5% of the mark price, exactly where the free tests' orders rest (±10% on these three) |
+| `DELTA_PERPETUAL_LEVERAGE=5` | Set on the pair in the account before any order, and left there afterwards |
+| `delta_perpetual_proxy_url` | Optional: REST and both WebSockets go through it. Needed when the key lists the proxy's IP rather than yours |
+
+What differs from CoinDCX and WazirX:
+
+* **The position list is late.** Delta's REST list of positions can take up to 10 s to show a change,
+  so it can say "no position" while one is open. The paid tests re-read it for up to 12 s
+  (`_POSITION_LAG`), and the safety net waits that long after the last order or fill before it
+  believes that nothing is open. The log's `REST_position_size` says how long it took.
+* **No leverage on positions.** Delta doesn't say which leverage a position has, so the connector
+  reports the one set on the contract. Test 18 checks that; tests 14 and 15 show that Delta applies it.
+* **No minimum order value.** The log warns that the exchange publishes none; one contract is the minimum.
+* **Costs are tiny.** Fees are 0.05% plus 18% GST on each leg, about 0.12% for an open and close, plus
+  the spread. The wallet has 8 decimals, so the wallet check of tests 18 and 19 allows 0.05% of the
+  position with no fixed minimum. The cost estimate leaves GST out.
+* **Funding time.** Delta's REST ticker has no next funding time, so the connector works it out from
+  the contract's funding interval until the `funding_rate` stream sends it.
+
 ### Global timing defaults
 
 ```ini
@@ -248,7 +275,7 @@ kinds of test, and each has its own command:
 | Command | Runs | Cost |
 |---|---|---|
 | `pytest test/e2e_tests/ -v` | **Free tests**: 01–06 and 09; on perpetual exchanges also 11–17. Their orders rest far from the market and never fill. The paid tests show as `SKIPPED (costs real money …)` | Nothing |
-| `pytest test/e2e_tests/ -v --paid` | **Paid tests only**: 07, 08 and 10 on spot exchanges, 18–21 on perpetual ones. They trade at the market | Real money: about 1–1.5 INR per buy-and-sell on the INR exchanges, two per exchange; about 0.8 INR per open-and-close on CoinDCX perpetual, four per run; about 0.9 INR on WazirX perpetual, four per run |
+| `pytest test/e2e_tests/ -v --paid` | **Paid tests only**: 07, 08 and 10 on spot exchanges, 18–21 on perpetual ones. They trade at the market | Real money: about 1–1.5 INR per buy-and-sell on the INR exchanges, two per exchange; about 0.8 INR per open-and-close on CoinDCX perpetual, four per run; about 0.9 INR on WazirX perpetual, four per run; on Delta perpetual, about 0.12% of one contract's value plus the spread, four per run |
 
 The first line of every run says which kind it is (`FREE run` / `PAID run`). In a paid
 run, each exchange prints a line like this **before its first paid order**:
@@ -356,7 +383,7 @@ from the market, so it never fills), and 07, 08 and 10 are skipped as spot only.
 | 17 | `test_17_positions_and_balance_match_rest` | Free (places no order) | The positions cache matches REST, no position on the pair, longs and shorts post the same collateral, the balance cache matches REST |
 | 18 | `test_18_long_open_and_close` | **Paid**: one open-and-close | The position (size, side, entry ≈ fill price, leverage) arrives over the user stream and REST; a close-only close leaves it flat; the wallet moves by the fills' PnL minus fees |
 | 19 | `test_19_short_open_and_close` | **Paid**: one open-and-close | The same, short |
-| 20 | `test_20_fills_match_rest` | **Paid**: places no order, but checks the fills of 18 and 19 | Each fill is marked OPEN or CLOSE, pays its fee in the collateral token (USDT on CoinDCX, INR on WazirX), and REST trade history agrees |
+| 20 | `test_20_fills_match_rest` | **Paid**: places no order, but checks the fills of 18 and 19 | Each fill is marked OPEN or CLOSE, pays its fee in the collateral token (USDT on CoinDCX, INR on WazirX, USD on Delta), and REST trade history agrees |
 | 21 | `test_21_partial_close` | **Paid**: two open-and-closes | Opens twice the size, closes half (half is left), then the rest. The log also says whether the smaller position arrived over the user stream |
 
 **Sizing by margin.** The fixture sets `{KEY}_LEVERAGE` (default 5) on the pair before any

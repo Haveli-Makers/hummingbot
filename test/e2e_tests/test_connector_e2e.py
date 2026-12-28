@@ -265,9 +265,11 @@ class _FillCollector(EventListener):
     def __init__(self) -> None:
         super().__init__()
         self._fills: List[OrderFilledEvent] = []
+        self.last_fill_at = float("-inf")  # time.monotonic() of the latest one
 
     def __call__(self, event: OrderFilledEvent) -> None:
         self._fills.append(event)
+        self.last_fill_at = time.monotonic()
 
     @property
     def fills(self) -> List[OrderFilledEvent]:
@@ -310,6 +312,7 @@ class ConnectorWrapper:
         # Perpetuals: (order, position action) of every order the paid tests
         # filled, so test 20 can check their fills against REST afterwards.
         self.filled_orders: List[tuple] = []
+        self.last_order_at = float("-inf")  # time.monotonic() of the latest place_order()
         # Surface (don't swallow) registration failures — a swallowed TypeError
         # here previously left the collectors unregistered and fills uncaptured.
         try:
@@ -385,6 +388,7 @@ def place_order(cx: ConnectorWrapper, side: TradeType, amount: Decimal, price: D
                 order_type: OrderType = OrderType.LIMIT) -> str:
     """Place an order on the test pair; on a perpetual exchange it opens (or closes) a position."""
     place = cx.connector.buy if side == TradeType.BUY else cx.connector.sell
+    cx.last_order_at = time.monotonic()
     client_id = place(cx.cfg.trading_pair, amount, order_type, price, **order_kwargs(cx, action))
     assert client_id, f"connector.{side.name.lower()}() returned an empty order id"
     return client_id
@@ -409,6 +413,10 @@ _MARGIN_SETTLE_DELAY = 0.5
 # wallet still showed it locked (23 Dec), and after test 05's cancel_all it took 30-43 s.
 # Checks that read margin back wait this long.
 _MARGIN_RELEASE_WAIT = 60
+# Seconds an exchange's REST position list can stay out of date after a fill, by
+# connector name. Until then it can show no position although one is open. Delta's
+# docs: "Change in position may take upto 10secs to reflect"; 2 s added.
+_POSITION_LAG = {"delta_perpetual": 12}
 
 
 async def refresh_positions(cx: ConnectorWrapper) -> None:
@@ -430,6 +438,33 @@ def position_on_pair(cx: ConnectorWrapper):
     return None
 
 
+async def refresh_settled_positions(cx: ConnectorWrapper) -> None:
+    """refresh_positions(), once REST must show whatever the latest order or fill did (see _POSITION_LAG)."""
+    changed_at = max(cx.last_order_at, cx._fill_collector.last_fill_at)
+    wait = changed_at + _POSITION_LAG.get(cx.cfg.connector_name, 0) - time.monotonic()
+    if wait > 0:
+        await asyncio.sleep(wait)
+    await refresh_positions(cx)
+
+
+async def refresh_positions_until(cx: ConnectorWrapper, amount: Decimal):
+    """
+    Re-read positions from REST until the pair's is `amount` in size (0 = none) or
+    _POSITION_LAG has passed: one read where there is no lag. Returns the position.
+    """
+    start = time.monotonic()
+    while True:
+        await refresh_positions(cx)
+        position = position_on_pair(cx)
+        size = abs(position.amount) if position is not None else Decimal("0")
+        waited = time.monotonic() - start
+        if size == amount or waited >= _POSITION_LAG.get(cx.cfg.connector_name, 0):
+            if cx.cfg.connector_name in _POSITION_LAG:
+                cx.log_value("REST_position_size", size, note=f"wanted {amount}, read for {waited:.1f}s")
+            return position
+        await asyncio.sleep(1)
+
+
 def crossing_price(cx: ConnectorWrapper, side: TradeType) -> Decimal:
     """A limit price 1% through the book, so the order fills at once at the best price."""
     bids, asks = get_orderbook_snapshot(cx)
@@ -448,7 +483,7 @@ async def flatten_position(cx: ConnectorWrapper, why: str) -> bool:
     if not cx.cfg.is_perpetual:
         return True
     for _ in range(3):
-        await refresh_positions(cx)
+        await refresh_settled_positions(cx)
         position = position_on_pair(cx)
         if position is None:
             return True
@@ -465,7 +500,7 @@ async def flatten_position(cx: ConnectorWrapper, why: str) -> bool:
         await wait_until_not_active(cx, client_id, timeout=cx.order_wait + 10)
         await ensure_order_cancelled(cx, client_id)
         await _capture_fills(cx, client_id, attempts=1)
-    await refresh_positions(cx)
+    await refresh_settled_positions(cx)
     position = position_on_pair(cx)
     if position is not None:
         cx.log(f"FLATTEN FAILED ({why}): {position.position_side.name} {position.amount} "

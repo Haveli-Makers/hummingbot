@@ -13,7 +13,7 @@ trade history).
 > `--paid`, which prints each exchange's estimated cost before its first paid order.
 > See [Running the Tests](#running-the-tests).
 >
-> **Perpetual (futures) exchanges** such as `coindcx_perpetual` run the free tests 01–06
+> **Perpetual (futures) exchanges** (`coindcx_perpetual`, `wazirx_perpetual`) run the free tests 01–06
 > and 09 too, plus their own tests 11–21 in `test_perpetual_e2e.py`: funding, leverage,
 > margin and positions. See [Perpetual Tests (11–21)](#perpetual-tests-1121).
 
@@ -203,6 +203,33 @@ The connector converts an INR wallet to USDT at CoinDCX's own futures conversion
 106 INR per USDT in Dec 2026, not the spot price), so balances in the log are in USDT; the
 paid cost line shows INR too.
 
+### 7. WazirX Perpetual (futures)
+
+`.env.example` has a `WAZIRX_PERPETUAL` block. It needs futures activated on the account, an API
+key allowed to trade futures, and about ₹400 free in the **futures** wallet (not the spot one).
+
+| Setting | What it does |
+|---|---|
+| `WAZIRX_PERPETUAL_PAIR_CANDIDATES=ZEC-INR,SOL-INR,XRP-INR,DOGE-INR` | INR pairs only: every WazirX contract takes its margin from the INR wallet, so nothing is converted. Their minimum order is ≈ ₹550 (BTC-INR's is ≈ ₹11,000). The cheapest to open and close is tested |
+| `WAZIRX_PERPETUAL_LEVERAGE=5` | Sent with every opening order: WazirX has no set-leverage call. At 5x the smallest order locks ≈ ₹115, and test 05 holds three |
+| `wazirx_perpetual_proxy_url` | Optional: REST and the WebSocket go through it. Required when the key is bound to the proxy's IP |
+
+What differs from CoinDCX:
+
+* **Refused by the connector, not by WazirX.** Test 12's 1000x and test 16's close-only orders
+  never reach the exchange: the connector checks the contract's published maximum itself, and
+  finds no position to close. Tests 14, 15, 18 and 19 show that WazirX really applies the leverage.
+* **Fees include GST.** A fill's fee is 0.04% plus 18% GST (≈ ₹0.28 on a ₹590 order), so in tests
+  18 and 19 the wallet matches the fills to within a paisa or two (the log's `off by`: WazirX
+  rounds to paise). The check allows 0.05% of the position (≈ ₹0.3), less than the ≈ ₹0.56 of
+  fees, so missing fees still fail it. The cost estimate uses 0.04% without GST, so an open and
+  close costs ≈ ₹0.1 more than it says.
+* **One new order at a time.** Of several orders arriving together WazirX accepts one and rejects
+  the rest (HTTP 409, code 3504), so the connector sends each once the one before it is answered.
+  Test 05, which places three at once, covers it.
+* **One request per second per endpoint** (code 2136 above that), so checks that re-read orders,
+  positions or balances take a little longer.
+
 ### Global timing defaults
 
 ```ini
@@ -221,7 +248,7 @@ kinds of test, and each has its own command:
 | Command | Runs | Cost |
 |---|---|---|
 | `pytest test/e2e_tests/ -v` | **Free tests**: 01–06 and 09; on perpetual exchanges also 11–17. Their orders rest far from the market and never fill. The paid tests show as `SKIPPED (costs real money …)` | Nothing |
-| `pytest test/e2e_tests/ -v --paid` | **Paid tests only**: 07, 08 and 10 on spot exchanges, 18–21 on perpetual ones. They trade at the market | Real money: about 1–1.5 INR per buy-and-sell on the INR exchanges, two per exchange; about 0.8 INR per open-and-close on CoinDCX perpetual, four per run |
+| `pytest test/e2e_tests/ -v --paid` | **Paid tests only**: 07, 08 and 10 on spot exchanges, 18–21 on perpetual ones. They trade at the market | Real money: about 1–1.5 INR per buy-and-sell on the INR exchanges, two per exchange; about 0.8 INR per open-and-close on CoinDCX perpetual, four per run; about 0.9 INR on WazirX perpetual, four per run |
 
 The first line of every run says which kind it is (`FREE run` / `PAID run`). In a paid
 run, each exchange prints a line like this **before its first paid order**:
@@ -329,8 +356,8 @@ from the market, so it never fills), and 07, 08 and 10 are skipped as spot only.
 | 17 | `test_17_positions_and_balance_match_rest` | Free (places no order) | The positions cache matches REST, no position on the pair, longs and shorts post the same collateral, the balance cache matches REST |
 | 18 | `test_18_long_open_and_close` | **Paid**: one open-and-close | The position (size, side, entry ≈ fill price, leverage) arrives over the user stream and REST; a close-only close leaves it flat; the wallet moves by the fills' PnL minus fees |
 | 19 | `test_19_short_open_and_close` | **Paid**: one open-and-close | The same, short |
-| 20 | `test_20_fills_match_rest` | **Paid**: places no order, but checks the fills of 18 and 19 | Each fill is marked OPEN or CLOSE, pays its fee in the collateral token (USDT), and REST trade history agrees |
-| 21 | `test_21_partial_close` | **Paid**: two open-and-closes | Opens twice the size, closes half (half is left), then the rest |
+| 20 | `test_20_fills_match_rest` | **Paid**: places no order, but checks the fills of 18 and 19 | Each fill is marked OPEN or CLOSE, pays its fee in the collateral token (USDT on CoinDCX, INR on WazirX), and REST trade history agrees |
+| 21 | `test_21_partial_close` | **Paid**: two open-and-closes | Opens twice the size, closes half (half is left), then the rest. The log also says whether the smaller position arrived over the user stream |
 
 **Sizing by margin.** The fixture sets `{KEY}_LEVERAGE` (default 5) on the pair before any
 order, and checks margin (value ÷ leverage) instead of coin balances. The automatic sizing

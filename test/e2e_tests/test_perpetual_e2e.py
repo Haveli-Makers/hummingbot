@@ -79,6 +79,12 @@ _FULLY_RELEASED = Decimal("0.01")
 # Funding settles at least every 8 hours on the exchanges this covers.
 _MAX_FUNDING_INTERVAL = 8 * 3600
 _POSITION_STREAM_WAIT = 15
+# How far the wallet may move from the fills' PnL, as a share of the position's value.
+# A round trip's fees are about 0.09-0.12% of it, so the tight limit catches missing
+# fees and still leaves room for rounding (WazirX keeps fees and the wallet in paise).
+# A wallet in another currency is priced at a rate that moves: allow more.
+_PNL_TOLERANCE = Decimal("0.0005")
+_PNL_TOLERANCE_CONVERTED = Decimal("0.003")
 # Test 12's leverage that every exchange must refuse.
 _ABSURD_LEVERAGE = 1000
 
@@ -171,16 +177,19 @@ async def _require_flat(cx: ConnectorWrapper) -> None:
 
 
 async def _wait_for_streamed_position(cx: ConnectorWrapper, side: PositionSide,
-                                      amount: Decimal) -> Tuple[bool, float]:
+                                      amount: Decimal, exact: bool = False) -> Tuple[bool, float]:
     """
-    Wait for the position to reach the cache WITHOUT reading positions from REST:
-    with no Clock, only the user stream can put it there.
+    Wait for a position of at least `amount` (exactly that, with exact=True) to
+    reach the cache WITHOUT reading positions from REST: with no Clock, only the
+    user stream can put it there.
     """
     start = time.monotonic()
     while time.monotonic() - start < _POSITION_STREAM_WAIT:
         position = position_on_pair(cx)
-        if position is not None and position.position_side == side and abs(position.amount) >= amount:
-            return True, time.monotonic() - start
+        if position is not None and position.position_side == side:
+            size = abs(position.amount)
+            if size == amount if exact else size >= amount:
+                return True, time.monotonic() - start
         await asyncio.sleep(0.5)
     return False, time.monotonic() - start
 
@@ -323,8 +332,8 @@ async def _open_and_close(cx: ConnectorWrapper, side: TradeType, label: str) -> 
         fees = sum((_fee_in(f, token) for f in open_fills + close_fills), Decimal("0"))
         pnl = gross - fees
         notional = opened * open_average
-        # The INR wallet is priced at a rate that moves, so allow a little.
-        tolerance = max(Decimal("0.02"), notional * Decimal("0.003"))
+        share = _PNL_TOLERANCE_CONVERTED if cx.cfg.margin_currency else _PNL_TOLERANCE
+        tolerance = max(Decimal("0.02"), notional * share)
         # The exchange gives the position's margin back late (CoinDCX): wait for it.
         start = time.monotonic()
         while True:
@@ -338,7 +347,8 @@ async def _open_and_close(cx: ConnectorWrapper, side: TradeType, label: str) -> 
         cx.log_value("fills", f"open avg {open_average:.8f}, close avg {close_average:.8f}, "
                               f"gross {gross:.6f}, fees {fees:.6f} {token}")
         cx.log_check("wallet_change_vs_realised_pnl", actual=f"{change:.6f} {token}",
-                     expected=f"{pnl:.6f} ± {tolerance:.4f}", note=f"after {waited:.0f}s")
+                     expected=f"{pnl:.6f} ± {tolerance:.4f}",
+                     note=f"off by {change - pnl:.6f}, after {waited:.0f}s")
         assert abs(change - pnl) <= tolerance, (
             f"[{name}] the wallet moved by {change:.6f} {token}, but the fills make a PnL of {pnl:.6f} "
             f"(gross {gross:.6f} - fees {fees:.6f}).")
@@ -657,6 +667,11 @@ class TestPerpetualE2E:
                                          PositionAction.CLOSE))
             closed = _filled(await _wait_for_fill(cx, order_ids[1], part))
             assert closed >= part, f"[{name}] the partial close did not fill: {_why_not_filled(cx, order_ids[1])}"
+            # Logged, not asserted: does the user stream carry what is LEFT of the position?
+            streamed, waited = await _wait_for_streamed_position(cx, PositionSide.LONG, opened - closed, exact=True)
+            cached = position_on_pair(cx)
+            cx.log_check("reduced position via user stream", actual=cached and cached.amount,
+                         expected=opened - closed, note=f"{'arrived' if streamed else 'NOT seen'} after {waited:.1f}s")
             await refresh_positions(cx)
             position = position_on_pair(cx)
             cx.log_check("position after closing part", actual=position and position.amount,

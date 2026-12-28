@@ -71,6 +71,7 @@ from hummingbot.core.data_type.common import OrderType, PositionAction, TradeTyp
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.event.event_listener import EventListener
 from hummingbot.core.event.events import MarketEvent, MarketOrderFailureEvent, OrderFilledEvent
+from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
 
 # ─── Environment loading ──────────────────────────────────────────────────────
 # All configuration (including credentials) is read exclusively from the .env
@@ -1410,7 +1411,7 @@ def _paid_cost_message(cfg: ExchangeConfig, tests: List[str]) -> str:
     if cfg.fill_round_trip_cost is None:
         return f"{head} {trades}; the cost can't be estimated (no order book or trading rule to price it)."
     total = len(tests) * cfg.fill_round_trip_cost
-    places = 4 if cfg.is_perpetual else 2  # perpetual costs are cents of USDT
+    places = 4 if cfg.is_perpetual and quote != "INR" else 2  # in USDT, a perpetual costs about a cent
     each = f"≈ {cfg.fill_round_trip_cost:.{places}f} each: " if len(tests) > 1 else ""
     if cfg.is_perpetual:
         wallet = (f" ≈ {total * cfg.margin_rate:.2f} {cfg.margin_currency}"
@@ -1491,6 +1492,21 @@ async def open_connector(request, cfg: ExchangeConfig):
     """
     One live connector session for a test module, yielding a ConnectorWrapper.
     Each test file opens its own (test_perpetual_e2e.py reuses this).
+    """
+    try:
+        async with _connector_session(request, cfg) as wrapper:
+            yield wrapper
+    finally:
+        # Connectors without a proxy share one HTTP session, tied to the event loop
+        # that first used it. Each test file has its own loop, so without this the
+        # second file's connector never gets ready. The next one opens a new session.
+        await ConnectionsFactory().close()
+
+
+@contextlib.asynccontextmanager
+async def _connector_session(request, cfg: ExchangeConfig):
+    """
+    The session behind open_connector.
 
     Lifecycle:
       1. Validates connector is registered in Hummingbot

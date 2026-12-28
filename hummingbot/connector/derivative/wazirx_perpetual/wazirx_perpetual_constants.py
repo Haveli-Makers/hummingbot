@@ -164,6 +164,12 @@ TIMESTAMP_SAFETY_MARGIN_MS = 2000
 # larger than that margin.
 RATE_LIMIT_WINDOW = 1.5
 
+# Creates are sent one at a time: of several arriving together WazirX accepts one
+# and rejects the rest (HTTP 409, code 3504; 4 bursts out of 4 on 2026-12-28). A
+# reply takes ~0.2s. Past this many seconds the next order goes out regardless, so
+# a request that hangs cannot hold back a closing order.
+CREATE_ORDER_MAX_HOLD = 5.0
+
 RATE_LIMITS = [
     RateLimit(limit_id=PING_PATH_URL, limit=1, time_interval=RATE_LIMIT_WINDOW),
     RateLimit(limit_id=SERVER_TIME_PATH_URL, limit=1, time_interval=RATE_LIMIT_WINDOW),

@@ -31,6 +31,7 @@ SUPPORTED_CONNECTORS = [
     "coindcx_perpetual",
     "wazirx",
     "wazirx_perpetual",
+    "delta_perpetual",
     "zebpay",
     "csx",
     "coinex",

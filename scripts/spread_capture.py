@@ -26,6 +26,7 @@ SUPPORTED_CONNECTORS = [
     "coindcx_perpetual",
     "wazirx",
     "wazirx_perpetual",
+    "delta_perpetual",
     "ajaib",
     "zebpay",
     "csx",
@@ -149,6 +150,10 @@ def get_rate_source(connector_name: str) -> RateSourceBase:
         from hummingbot.core.rate_oracle.sources.coinswitch_rate_source import CoinswitchRateSource
 
         return CoinswitchRateSource()
+    elif connector_name_lower == "delta_perpetual":
+        from hummingbot.core.rate_oracle.sources.delta_perpetual_rate_source import DeltaPerpetualRateSource
+
+        return DeltaPerpetualRateSource()
     elif connector_name_lower == "zebpay":
         from hummingbot.core.rate_oracle.sources.zebpay_rate_source import ZebpayRateSource
 

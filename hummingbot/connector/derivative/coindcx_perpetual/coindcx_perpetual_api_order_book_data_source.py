@@ -4,6 +4,7 @@ import time
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+import aiohttp
 import socketio
 
 from hummingbot.connector.derivative.coindcx_perpetual import (
@@ -62,12 +63,16 @@ class CoinDCXPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                  trading_pairs: List[str],
                  connector: 'CoindcxPerpetualDerivative',
                  api_factory: WebAssistantsFactory,
-                 domain: str = CONSTANTS.DEFAULT_DOMAIN):
+                 domain: str = CONSTANTS.DEFAULT_DOMAIN,
+                 proxy_url: Optional[str] = None):
         super().__init__(trading_pairs)
         self._connector = connector
         self._api_factory = api_factory
         self._domain = domain
+        self._proxy_url = proxy_url
         self._client: Optional[socketio.AsyncClient] = None
+        # The proxied aiohttp session of the current connection, if there is a proxy. Closed in _disconnect.
+        self._http_session: Optional[aiohttp.ClientSession] = None
         # depth-snapshot frames identify the instrument by market symbol
         # ("BTCUSDT"), unlike every other endpoint which uses "B-BTC_USDT".
         self._market_symbol_to_trading_pair: Dict[str, str] = {
@@ -127,7 +132,8 @@ class CoinDCXPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                 await self._disconnect()
 
     def _build_client(self) -> socketio.AsyncClient:
-        client = socketio.AsyncClient(logger=False, reconnection=False)
+        self._http_session = web_utils.build_proxy_session(self._proxy_url)
+        client = socketio.AsyncClient(logger=False, reconnection=False, http_session=self._http_session)
         snapshot_queue = self._message_queue[self._snapshot_messages_queue_key]
         trade_queue = self._message_queue[self._trade_messages_queue_key]
         funding_queue = self._message_queue[self._funding_info_messages_queue_key]
@@ -177,12 +183,19 @@ class CoinDCXPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
                            f"{self._trading_pairs}.")
 
     async def _disconnect(self):
-        if self._client is not None:
-            try:
-                await self._client.disconnect()
-            except Exception:
-                self.logger().debug("CoinDCX futures stream disconnect failed", exc_info=True)
+        try:
+            if self._client is not None:
+                try:
+                    await self._client.disconnect()
+                except Exception:
+                    self.logger().debug("CoinDCX futures stream disconnect failed", exc_info=True)
+        finally:
+            # disconnect() raises CancelledError once wait() was cancelled, so the session is
+            # closed here whatever happens: engine.io never closes a session it was given.
             self._client = None
+            if self._http_session is not None:
+                session, self._http_session = self._http_session, None
+                await session.close()
 
     async def _ping_task(self):
         try:

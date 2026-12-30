@@ -34,6 +34,10 @@ INSTRUMENT = {
     "max_leverage_long": 20.0,
 }
 
+# CoinDCX's futures conversion rate as its conversions endpoint returned it live (24 Dec 2026).
+CONVERSION_ROW = {"symbol": "USDTINR", "margin_currency_short_name": "INR", "target_currency_short_name": "USDT",
+                  "conversion_price": 106.0, "last_updated_at": 1795260258610}
+
 
 class CoindcxPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
     def setUp(self):
@@ -601,7 +605,49 @@ class CoindcxPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(Decimal("10.0"), self.exchange._account_available_balances["USDT"])
         self.assertEqual(Decimal("12.0"), self.exchange._account_balances["USDT"])
 
-    async def test_conversion_rate_reads_the_spot_ticker_and_caches(self):
+    async def test_conversion_rate_reads_coindcx_rate_and_caches(self):
+        """CoinDCX settles INR margin at its own fixed rate, not spot (106.0 vs 97.75 live, 24 Dec 2026)."""
+        inr = self._inr_exchange()
+        inr._api_request = AsyncMock(return_value=[
+            {"margin_currency_short_name": "EUR", "target_currency_short_name": "USDT", "conversion_price": 0.9},
+            CONVERSION_ROW])
+        inr._spot_conversion_rate = AsyncMock(return_value=Decimal("97.75"))
+
+        self.assertEqual(Decimal("106.0"), await inr._margin_conversion_rate())
+        self.assertEqual(Decimal("106.0"), await inr._margin_conversion_rate())
+        inr._api_request.assert_awaited_once()  # cached, not re-fetched every poll
+        request = inr._api_request.await_args.kwargs
+        self.assertEqual(CONSTANTS.CONVERSIONS_PATH_URL, request["path_url"])
+        self.assertTrue(request["is_auth_required"])
+        inr._spot_conversion_rate.assert_not_awaited()
+
+    async def test_conversion_rate_keeps_coindcx_rate_when_it_cannot_be_read(self):
+        inr = self._inr_exchange()
+        inr._api_request = AsyncMock(side_effect=[[CONVERSION_ROW], IOError("HTTP status is 500")])
+        inr._spot_conversion_rate = AsyncMock(return_value=Decimal("97.75"))
+        self.assertEqual(Decimal("106.0"), await inr._margin_conversion_rate())
+
+        inr._conversion_rate_ts -= CONSTANTS.CONVERSION_RATE_TTL  # let the cache expire
+        with self.assertLogs(inr.logger(), level="WARNING") as logs:
+            self.assertEqual(Decimal("106.0"), await inr._margin_conversion_rate())
+        self.assertIn("keeping the last one: 1 USDT = 106.0 INR", logs.output[0])
+        inr._spot_conversion_rate.assert_not_awaited()
+
+    async def test_conversion_rate_falls_back_to_spot_until_coindcx_answers(self):
+        inr = self._inr_exchange()
+        inr._api_request = AsyncMock(side_effect=[IOError("HTTP status is 401"), [CONVERSION_ROW]])
+        inr._spot_conversion_rate = AsyncMock(return_value=Decimal("97.75"))
+
+        with self.assertLogs(inr.logger(), level="WARNING") as logs:
+            self.assertEqual(Decimal("97.75"), await inr._margin_conversion_rate())
+        self.assertIn("the current conversion rate is the USDTINR spot rate: 1 USDT = 97.75 INR", logs.output[0])
+        self.assertNotIn("%", logs.output[0])
+
+        inr._conversion_rate_ts -= CONSTANTS.CONVERSION_RATE_TTL
+        self.assertEqual(Decimal("106.0"), await inr._margin_conversion_rate(),
+                         "CoinDCX's rate replaces spot as soon as it can be read")
+
+    async def test_spot_fallback_reads_the_ticker(self):
         inr = self._inr_exchange()
         calls = []
 
@@ -614,9 +660,8 @@ class CoindcxPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
         assistant.execute_request = AsyncMock(side_effect=fake_execute)
         inr._web_assistants_factory.get_rest_assistant = AsyncMock(return_value=assistant)
 
-        self.assertEqual(Decimal("100.25"), await inr._margin_conversion_rate())
-        self.assertEqual(Decimal("100.25"), await inr._margin_conversion_rate())
-        self.assertEqual(1, len(calls), "rate should be cached, not re-fetched every poll")
+        self.assertEqual(Decimal("100.25"), await inr._spot_conversion_rate("USDTINR"))
+        self.assertEqual(1, len(calls))
 
     async def test_conversion_rate_is_one_for_usdt_margin(self):
         self.assertEqual(Decimal("1"), await self.exchange._margin_conversion_rate())

@@ -1,6 +1,8 @@
 import time
 from typing import Callable, Optional
 
+import aiohttp
+
 from hummingbot.connector.derivative.coindcx_perpetual import coindcx_perpetual_constants as CONSTANTS
 from hummingbot.connector.time_synchronizer import TimeSynchronizer
 from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
@@ -70,6 +72,24 @@ def _build_connections_factory(proxy_url: Optional[str]):
 
     from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
     return ConnectionsFactory()
+
+
+def build_proxy_session(proxy_url: Optional[str]) -> Optional[aiohttp.ClientSession]:
+    """
+    An aiohttp session that connects through the proxy, for one Socket.IO connection, or None without a proxy.
+
+    The streams use python-socketio, which opens its own connections instead of going through the
+    WebAssistantsFactory, so the proxy has to reach it as the client's http_session. A key bound to the proxy's IP
+    is refused on a direct connection (CoinDCX answers 401), and the private stream then delivers nothing. The caller
+    closes the session after the client disconnects, because engine.io never closes a session it was given. Make a
+    new one for every connection: engine.io replaces a closed session with a plain, direct one without saying so.
+    """
+    if not proxy_url:
+        return None
+    from aiohttp_socks import ProxyConnector
+
+    # The same settings as ProxyConnectionsFactory: SOCKS or HTTP, with host names resolved by the proxy.
+    return aiohttp.ClientSession(connector=ProxyConnector.from_url(proxy_url, rdns=True))
 
 
 def create_throttler() -> AsyncThrottler:

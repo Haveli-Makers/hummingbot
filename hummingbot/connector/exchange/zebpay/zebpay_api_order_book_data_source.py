@@ -1,5 +1,6 @@
 import asyncio
 import time
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from hummingbot.connector.exchange.zebpay import zebpay_constants as CONSTANTS
@@ -24,6 +25,9 @@ class ZebpayAPIOrderBookDataSource(OrderBookTrackerDataSource):
     """
 
     ORDERBOOK_DEPTH = 50
+    # Trades remembered per pair, so a trade still in a later poll's response isn't passed on again. A response
+    # holds ~50 trades (live check), so this covers many polls.
+    SEEN_TRADES_LIMIT = 1000
 
     def __init__(
         self,
@@ -36,8 +40,9 @@ class ZebpayAPIOrderBookDataSource(OrderBookTrackerDataSource):
         self._connector = connector
         self._api_factory = api_factory
         self._domain = domain
-        # Per pair: sort key of the newest public trade already passed on.
-        self._last_trade_key: Dict[str, Tuple[float, int]] = {}
+        # Per pair: the public trades already seen, oldest first (see _new_trades).
+        self._seen_trades: Dict[str, "OrderedDict[Any, None]"] = {}
+        self._warned_unordered_trade = False
 
     def _time(self) -> float:
         return time.time()
@@ -203,19 +208,40 @@ class ZebpayAPIOrderBookDataSource(OrderBookTrackerDataSource):
         the oldest trade, a day stale, and re-fired every trade event on every poll.
 
         The first poll passes on only the newest trade: it sets the price without
-        replaying a day of history as fresh trades.
+        replaying a day of history as fresh trades. After that, a trade is new if it
+        hasn't been seen, judged by its id (or, without one, its whole content), so
+        trades whose sort keys tie are never lost. The response is reversed before the
+        stable sort, so such ties keep oldest-first order.
         """
-        ordered = sorted(trades, key=self._trade_sort_key)
+        ordered = sorted(reversed(trades), key=self._trade_sort_key)
         if not ordered:
             return []
-        last_key = self._last_trade_key.get(trading_pair)
-        if last_key is None:
+        if not self._warned_unordered_trade and any(
+                min(self._trade_sort_key(t)) <= 0 for t in ordered):
+            self._warned_unordered_trade = True
+            self.logger().warning(
+                f"Zebpay listed a {trading_pair} trade without a usable timestamp or numeric id; "
+                f"such trades are kept in the order Zebpay lists them.")
+        seen = self._seen_trades.get(trading_pair)
+        if seen is None:
+            seen = self._seen_trades[trading_pair] = OrderedDict()
             new = ordered[-1:]
         else:
-            new = [t for t in ordered if self._trade_sort_key(t) > last_key]
-        if new:
-            self._last_trade_key[trading_pair] = self._trade_sort_key(new[-1])
+            new = [t for t in ordered if self._trade_identity(t) not in seen]
+        for trade in ordered:
+            seen[self._trade_identity(trade)] = None
+            seen.move_to_end(self._trade_identity(trade))
+        while len(seen) > self.SEEN_TRADES_LIMIT:
+            seen.popitem(last=False)
         return new
+
+    @staticmethod
+    def _trade_identity(trade: Dict[str, Any]) -> Any:
+        trade_id = trade.get("id", trade.get("tradeId"))
+        if trade_id is not None and str(trade_id) != "":
+            return "id", str(trade_id)
+        return ("content", str(trade.get("timestamp", trade.get("createdAt"))), str(trade.get("price")),
+                str(trade.get("amount", trade.get("quantity"))), str(trade.get("side")), str(trade.get("isBuyerMaker")))
 
     async def _request_public_trades(self, trading_pair: str):
         """GET the recent public trades for one pair. Raises on failure (caller isolates)."""

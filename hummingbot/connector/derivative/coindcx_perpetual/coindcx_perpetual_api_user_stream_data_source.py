@@ -2,6 +2,7 @@ import asyncio
 import json
 from typing import TYPE_CHECKING, Any, List, Optional
 
+import aiohttp
 import socketio
 
 from hummingbot.connector.derivative.coindcx_perpetual import (
@@ -37,14 +38,18 @@ class CoinDCXPerpetualAPIUserStreamDataSource(UserStreamTrackerDataSource):
                  trading_pairs: List[str],
                  connector: 'CoindcxPerpetualDerivative',
                  api_factory: WebAssistantsFactory,
-                 domain: str = CONSTANTS.DEFAULT_DOMAIN):
+                 domain: str = CONSTANTS.DEFAULT_DOMAIN,
+                 proxy_url: Optional[str] = None):
         super().__init__()
         self._auth = auth
         self._trading_pairs = trading_pairs
         self._connector = connector
         self._api_factory = api_factory
         self._domain = domain
+        self._proxy_url = proxy_url
         self._client: Optional[socketio.AsyncClient] = None
+        # The proxied aiohttp session of the current connection, if there is a proxy. Closed in _disconnect.
+        self._http_session: Optional[aiohttp.ClientSession] = None
         self._last_recv_time: float = 0.0
 
     @property
@@ -81,7 +86,9 @@ class CoinDCXPerpetualAPIUserStreamDataSource(UserStreamTrackerDataSource):
                 await self._disconnect()
 
     def _build_client(self, output: asyncio.Queue) -> socketio.AsyncClient:
-        client = socketio.AsyncClient(logger=False, reconnection=False)
+        # A key bound to the proxy's IP is refused on a direct connection, and the stream then delivers nothing.
+        self._http_session = web_utils.build_proxy_session(self._proxy_url)
+        client = socketio.AsyncClient(logger=False, reconnection=False, http_session=self._http_session)
 
         @client.event
         async def connect():
@@ -132,12 +139,19 @@ class CoinDCXPerpetualAPIUserStreamDataSource(UserStreamTrackerDataSource):
         return None
 
     async def _disconnect(self):
-        if self._client is not None:
-            try:
-                await self._client.disconnect()
-            except Exception:
-                self.logger().debug("CoinDCX futures private stream disconnect failed", exc_info=True)
+        try:
+            if self._client is not None:
+                try:
+                    await self._client.disconnect()
+                except Exception:
+                    self.logger().debug("CoinDCX futures private stream disconnect failed", exc_info=True)
+        finally:
+            # disconnect() raises CancelledError once wait() was cancelled, so the session is
+            # closed here whatever happens: engine.io never closes a session it was given.
             self._client = None
+            if self._http_session is not None:
+                session, self._http_session = self._http_session, None
+                await session.close()
 
     async def _ping_task(self):
         try:

@@ -315,3 +315,39 @@ class WazirxUserStreamReviewFixTests(IsolatedAsyncioWrapperTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await self.source.listen_for_user_stream(asyncio.Queue())
         self.source._auth.get_ws_auth_key.assert_awaited_with(force_refresh=True)
+
+    # ── PR #29 reviews 6367551783 and 6367571310 ─────────────────────────────
+    async def test_receive_time_is_cleared_when_a_connection_ends(self):
+        # A time kept from the last connection reports a reconnect that never subscribes as live.
+        self.source._last_recv_time = 123.0
+        self.source._auth.get_ws_auth_key = AsyncMock(side_effect=IOError("connection refused"))
+        with patch.object(self.source, "_sleep", new=AsyncMock(side_effect=asyncio.CancelledError())):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.source.listen_for_user_stream(asyncio.Queue())
+        self.assertEqual(0.0, self.source.last_recv_time)
+
+    async def test_stream_subscribes_with_the_key_the_provider_gives(self):
+        key_1, key_2 = MagicMock(), MagicMock()
+        in_rotation = [key_1]
+        source = WazirxAPIUserStreamDataSource(auth=key_1, auth_provider=lambda: in_rotation[0])
+        in_rotation[0] = key_2  # WazirX rejected key 1
+        key_2.get_ws_auth_key = AsyncMock(side_effect=asyncio.CancelledError())
+        with self.assertRaises(asyncio.CancelledError):
+            await source.listen_for_user_stream(asyncio.Queue())
+        key_2.get_ws_auth_key.assert_awaited_once_with(force_refresh=True)
+        key_1.get_ws_auth_key.assert_not_called()
+
+    async def test_stream_reconnects_when_its_key_leaves_rotation(self):
+        key_1, key_2 = MagicMock(), MagicMock()
+        in_rotation = [key_1]
+        source = WazirxAPIUserStreamDataSource(auth=key_1, auth_provider=lambda: in_rotation[0])
+        source._connection_auth = key_1
+        ws = MagicMock(closed=False)
+        ws.send_json = AsyncMock()
+        ws.close = AsyncMock()
+        source._ws = ws
+        in_rotation[0] = key_2
+        with patch.object(CONSTANTS, "WS_HEARTBEAT_TIME_INTERVAL", 0):
+            await source._ping_loop()
+        ws.close.assert_awaited_once()
+        ws.send_json.assert_not_called()

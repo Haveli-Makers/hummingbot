@@ -14,6 +14,7 @@ from hummingbot.connector.exchange.coinswitch import (
     coinswitch_web_utils as web_utils,
 )
 from hummingbot.connector.exchange.coinswitch.coinswitch_exchange import CoinswitchExchange
+from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.data_type.trade_fee import DeductedFromReturnsTradeFee
@@ -631,11 +632,11 @@ class CoinswitchReviewFixTests(IsolatedAsyncioWrapperTestCase):
         self.exchange = _make_exchange(trading_pairs=[self.trading_pair])
         self.exchange._set_trading_pair_symbol_map(bidict({"BTC/INR": self.trading_pair}))
 
-    def _order(self, client_id="x-CS-1", exchange_id="ex-1", amount="1.0") -> InFlightOrder:
+    def _order(self, client_id="x-CS-1", exchange_id="ex-1", amount="1.0", price="100") -> InFlightOrder:
         order = InFlightOrder(
             client_order_id=client_id, exchange_order_id=exchange_id,
             trading_pair=self.trading_pair, order_type=OrderType.LIMIT,
-            trade_type=TradeType.BUY, price=Decimal("100"),
+            trade_type=TradeType.BUY, price=Decimal(price),
             amount=Decimal(amount), creation_timestamp=1_700_000_000.0,
         )
         self.exchange._order_tracker.start_tracking_order(order)
@@ -758,6 +759,81 @@ class CoinswitchReviewFixTests(IsolatedAsyncioWrapperTestCase):
             await self.exchange._user_stream_event_listener()
         self.assertEqual(Decimal("2"), self.exchange._account_available_balances["BTC"])
         self.assertEqual(Decimal("3"), self.exchange._account_balances["BTC"])
+
+    # ── PR #29 review 6367551783 ──────────────────────────────────────────────
+    @staticmethod
+    def _rest_trades(qty="0.5", price="100"):
+        return {"data": {"trades": [{"trade_id": "t-1", "qty": qty, "price": price,
+                                     "time": 1_700_000_001_000, "fee": "0.02", "fee_asset": "INR"}]}}
+
+    async def test_a_later_partial_fill_is_priced_from_the_average_not_at_it(self):
+        # `v` averages everything filled so far: 1 @ 100 then 1 @ 110 sends v=105 on the
+        # second frame, and the second fill was at 110, not 105.
+        order = self._order(exchange_id="ex-5", amount="2.0", price="120")
+        self.exchange._process_order_frame(self._frame(order_id="ex-5", z="1.0", v="100"))
+        self.exchange._process_order_frame(self._frame(order_id="ex-5", status="EXECUTED", z="2.0", v="105"))
+        self.assertEqual(Decimal("110"), order.order_fills["ex-5-2.0"].fill_price)
+        self.assertEqual(Decimal("210"), order.executed_amount_quote)
+
+    async def test_rest_trades_of_an_order_the_websocket_filled_are_not_counted_again(self):
+        # The websocket recorded 0.5 under its cumulative-keyed id; REST then reports the same
+        # execution under the venue's trade id, which the trade-id dedup can't match.
+        order = self._order(exchange_id="ex-6")
+        self.exchange._process_order_frame(self._frame(order_id="ex-6", z="0.5", v="100"))
+        with patch.object(self.exchange, "_api_get", new=AsyncMock(return_value=self._rest_trades())):
+            trades = await self.exchange._all_trade_updates_for_order(order)
+        self.assertEqual(1, len(trades), "REST should still report what it says")
+        for trade in trades:
+            self.exchange._order_tracker.process_trade_update(trade)
+        self.assertEqual(Decimal("0.5"), order.executed_amount_base)
+        self.assertNotIn("ex-6", self.exchange._rest_fill_order_ids)
+
+    async def test_a_frame_handled_before_the_open_update_task_still_matches(self):
+        # The tracker applies the placement's OPEN update in a task of its own. A frame handled
+        # before that task runs must still find the order, or it is held for a later frame that
+        # a marketable order never sends.
+        order = InFlightOrder(
+            client_order_id="x-CS-7", trading_pair=self.trading_pair, order_type=OrderType.LIMIT,
+            trade_type=TradeType.BUY, price=Decimal("100"), amount=Decimal("1.0"),
+            creation_timestamp=1_700_000_000.0,
+        )
+        self.exchange._order_tracker.start_tracking_order(order)
+        self.exchange._place_order = AsyncMock(return_value=("ex-7", 1_700_000_000.5))
+        await self.exchange._place_order_and_process_update(order)
+        self.assertTrue(self.exchange._process_order_frame(self._frame(order_id="ex-7", status="EXECUTED", z="1.0")))
+        self.assertEqual(Decimal("1.0"), order.executed_amount_base)
+
+    async def test_held_frames_are_retried_on_the_status_poll(self):
+        self.exchange._defer_order_frame("ex-8", self._frame(order_id="ex-8", status="EXECUTED", z="1.0"))
+        order = self._order(client_id="x-CS-8", exchange_id="ex-8")
+        with patch.object(ExchangePyBase, "_update_order_status", new=AsyncMock()):
+            await self.exchange._update_order_status()
+        self.assertEqual(Decimal("1.0"), order.executed_amount_base)
+
+    async def test_frames_of_orders_this_connector_did_not_place_are_not_held(self):
+        async def foreign_frame():
+            yield self._frame(order_id="ex-foreign", status="EXECUTED", z="1.0")
+
+        with patch.object(self.exchange, "_iter_user_event_queue", foreign_frame):
+            await self.exchange._user_stream_event_listener()
+        self.assertEqual({}, self.exchange._deferred_order_frames)
+
+        # While an order of ours waits for its placement response, the frame may be its own.
+        self.exchange._order_tracker.start_tracking_order(InFlightOrder(
+            client_order_id="x-CS-10", trading_pair=self.trading_pair, order_type=OrderType.LIMIT,
+            trade_type=TradeType.BUY, price=Decimal("100"), amount=Decimal("1.0"),
+            creation_timestamp=1_700_000_000.0,
+        ))
+        with patch.object(self.exchange, "_iter_user_event_queue", foreign_frame):
+            await self.exchange._user_stream_event_listener()
+        self.assertIn("ex-foreign", self.exchange._deferred_order_frames)
+
+    async def test_fill_source_sets_forget_orders_no_longer_tracked(self):
+        self.exchange._rest_fill_order_ids.add("ex-gone")
+        order = self._order(exchange_id="ex-11")
+        with patch.object(self.exchange, "_api_get", new=AsyncMock(return_value=self._rest_trades())):
+            await self.exchange._all_trade_updates_for_order(order)
+        self.assertEqual({"ex-11"}, self.exchange._rest_fill_order_ids)
 
 
 async def _agen(items):

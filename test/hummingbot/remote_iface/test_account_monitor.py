@@ -321,6 +321,17 @@ class AccountMonitorTests(IsolatedAsyncioWrapperTestCase):
         self.assertTrue(result["balances_ok"])
         self.assertEqual("rest", result["mode"])
 
+    async def test_a_fills_fee_asset_is_written_where_the_exchange_names_it(self):
+        # WazirX says feeCurrency, CoinEx fee_ccy, CoinSwitch fee_asset (None when unknown); CoinDCX doesn't say.
+        self.connector.trade_pages = [[{**trade("1", T0 + 100), "feeCurrency": "wrx"},
+                                       {**trade("2", T0 + 200), "fee_ccy": "USDT"},
+                                       {**trade("3", T0 + 300), "fee_asset": "INR"},
+                                       {**trade("4", T0 + 400), "fee_asset": None}, trade("5", T0 + 500)]]
+        await self.monitor.update()
+        self.assertEqual([("1", "WRX"), ("2", "USDT"), ("3", "INR"), ("4", None), ("5", None)],
+                         [(tags["trade_id"], fields.get("fee_asset"))
+                          for tags, fields, _ in self.writer.rows("account_fill")])
+
     async def test_fills_are_read_a_page_at_a_time_and_never_written_twice(self):
         monitor = self.make_monitor(page_size=2)
         self.connector.trade_pages = [

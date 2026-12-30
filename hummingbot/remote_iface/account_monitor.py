@@ -51,6 +51,7 @@ logger = logging.getLogger(__name__)
 
 TRADE_PAGES_PER_UPDATE = 10
 TIME_KEYS = ("timestamp", "time", "created_at")  # a trade's time, in epoch ms or s, by exchange
+FEE_ASSET_KEYS = ("fee_asset", "feeCurrency", "fee_ccy", "commissionAsset")  # the asset of a trade's fee, by exchange
 # get_account_fills is asked for this much before the newest fill written: the pairs are read one after another, so a
 # fill can land in a second that another pair's newer fill already moved the cursor past.
 FILL_OVERLAP_MS = 60_000
@@ -400,7 +401,7 @@ class AccountMonitor:
         if trade_id in self._written_trades:  # from the stream, or an earlier read
             return 0
         pair = first(raw, "trading_pair") or await self._trading_pair(first(raw, "symbol", "market", "pair"))
-        extra = {"fee_asset": str(first(raw, "fee_asset") or "").upper() or None,
+        extra = {"fee_asset": str(first(raw, *FEE_ASSET_KEYS) or "").upper() or None,
                  "tds": as_float(first(raw, "tds")),
                  "tds_asset": str(first(raw, "tds_asset") or "").upper() or None}
         self._write_fill_row(trade_id, str(pair), str(first(raw, "side") or "").upper(),

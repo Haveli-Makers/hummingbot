@@ -21,8 +21,9 @@ Tables:
                       order's status is the exchange's (filled, cancelled, ...), or "closed" when a REST read no longer
                       lists it. An order still open after OPEN_ORDER_REFRESH_S gets a refresh row, so that a short
                       window always finds every open order.
-    account_fill      each trade, at the trade's own time. Writing a trade again overwrites it: nothing is counted
-                      twice.
+    account_fill      each trade, at the trade's own time: order_id, price, amount, quote_amount and fee, and
+                      fee_asset where the exchange names it; tagged pair, side and trade_id. Writing a trade again
+                      overwrites it: nothing is counted twice.
     account_update    one row per REST read: which reads worked (balances_ok, orders_ok, fills_ok), counts, errors,
                       the mode (stream or rest), and the stream messages and reconnects since the previous read.
     market            per pair, when its order book changes, and every MARKET_HEARTBEAT_S while it doesn't: best bid
@@ -43,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 TRADE_PAGES_PER_UPDATE = 10
 TIME_KEYS = ("timestamp", "time", "created_at")  # a trade's time, in epoch ms or s, by exchange
+FEE_ASSET_KEYS = ("fee_asset", "feeCurrency", "fee_ccy", "commissionAsset")  # the asset of a trade's fee, by exchange
 OPEN_STATUSES = {"init", "open", "partially_filled", "untriggered"}
 CLOSED_STATUS = "closed"  # a REST read no longer lists the order, and no stream message said how it ended
 OPEN_ORDER_REFRESH_S = 30 * 60
@@ -347,7 +349,8 @@ class AccountMonitor:
             return 0
         self._write_fill_row(trade_id, await self._trading_pair(first(raw, "symbol", "market", "pair")),
                              str(first(raw, "side") or "").upper(), str(first(raw, "order_id", "orderId") or ""),
-                             price, amount, as_float(first(raw, "fee_amount", "fee", "commission")), at_ms)
+                             price, amount, as_float(first(raw, "fee_amount", "fee", "commission")), at_ms,
+                             extra={"fee_asset": str(first(raw, *FEE_ASSET_KEYS) or "").upper() or None})
         return 1
 
     async def _trading_pair(self, symbol: Any) -> str:
@@ -399,11 +402,13 @@ class AccountMonitor:
                                  {"total": total, "available": available}, self._next_ns()))
 
     def _write_fill_row(self, trade_id: str, pair: str, side: str, order_id: str, price: float, amount: float,
-                        fee: Optional[float], at_ms: float):
+                        fee: Optional[float], at_ms: float, extra: Optional[Dict[str, Any]] = None):
+        """`extra`: fee_asset, written when the exchange gives it."""
         self._written_trades.put(trade_id, at_ms)
+        fields = {"order_id": order_id, "price": price, "amount": amount, "quote_amount": price * amount, "fee": fee}
+        fields.update({key: value for key, value in (extra or {}).items() if value is not None})
         self._writer.add(to_line(
-            "account_fill", {**self._tags, "pair": pair, "side": side, "trade_id": trade_id},
-            {"order_id": order_id, "price": price, "amount": amount, "quote_amount": price * amount, "fee": fee},
+            "account_fill", {**self._tags, "pair": pair, "side": side, "trade_id": trade_id}, fields,
             int(at_ms * 1_000_000)))
 
     def _next_ns(self) -> int:

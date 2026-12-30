@@ -36,6 +36,15 @@ from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFa
 s_decimal_0 = Decimal("0")
 
 _ERROR_CODE_PATTERN = re.compile(r'"code"\s*:\s*(\d+)')
+_HTTP_STATUS_PATTERN = re.compile(r"HTTP status is (\d{3})")
+
+
+class _OrderNotSent(Exception):
+    """The order left the create queue before its request went out."""
+
+
+class _CreateUnconfirmed(Exception):
+    """WazirX could not be asked whether it has the order."""
 
 
 class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
@@ -63,10 +72,11 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
     * **requestId is the client order id.** WazirX accepts a client-chosen,
       alphanumeric ``requestId`` and echoes it as ``c`` on the order stream, so
       orders are matched by client id from the first frame; a create whose
-      outcome is unknown (5xx, timeout) is looked up by it instead of failing.
+      outcome is unknown (5xx, timeout, cut-off reply) is looked up by it, and the
+      order stays pending until WazirX has said whether it exists.
     * **Orders are created one at a time.** Of several creates arriving together
       WazirX accepts one and rejects the rest (HTTP 409, code 3504), so each waits
-      for the reply to the one before it.
+      for the reply to the one before it. One cancelled while waiting is never sent.
     * **Cancel acknowledgements are not trusted** as terminal: a cancel moves the
       order to PENDING_CANCEL and the order stream or the REST poll settles it,
       so a fill racing the cancel is not lost.
@@ -101,7 +111,19 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
         self._position_ids: Dict[str, int] = {}
         # Held while a create request awaits its reply (see _create_order_turn).
         self._create_order_lock = asyncio.Lock()
+        # Client ids of orders whose create request has not gone out yet. Taking one
+        # out of the set keeps its request from being sent.
+        self._unsent_orders: Set[str] = set()
+        # Client ids of orders WazirX has not confirmed yet, the unsent ones included.
+        # Until it does, "Unknown requestId" does not mean the order is gone.
+        self._unconfirmed_orders: Set[str] = set()
+        # Unconfirmed orders to cancel as soon as WazirX confirms them.
+        self._cancel_once_confirmed: Set[str] = set()
         self._derived_balance_logged = False
+        # Assets the futures wallet itself holds, as opposed to a derived balance.
+        self._native_assets: Set[str] = set()
+        # When the stream last updated each pair's position (monotonic seconds).
+        self._position_stream_times: Dict[str, float] = {}
         # When the clock was last resynced, successfully or not (see _update_time_synchronizer).
         self._last_time_sync_attempt: float = 0.0
 
@@ -219,6 +241,8 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
         )
 
     async def stop_network(self):
+        # Orders still queued must not go out once nothing manages them any more.
+        self._unsent_orders.clear()
         await super().stop_network()
 
         if self._pending_trade_events_task is not None:
@@ -285,16 +309,29 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
     @staticmethod
     def _is_outcome_unknown(exception: Exception) -> bool:
         """
-        True when a create request may or may not have reached the matching
-        engine: a timeout, a dropped connection or an HTTP 5xx. The docs ask for
-        the order to be looked up by requestId rather than assumed failed.
+        True when a create may have reached the matching engine: a timeout, a
+        dropped connection, a reply cut off or unreadable, an HTTP 5xx. The docs ask
+        for the order to be looked up by requestId rather than assumed failed. Only
+        a refusal from WazirX (HTTP 4xx) or never having connected rules it out.
         """
-        if isinstance(exception, (asyncio.TimeoutError, ConnectionError, aiohttp.ClientConnectionError)):
+        never_connected = (isinstance(exception, aiohttp.ClientConnectorError)
+                           # Raised while connecting through a proxy. Told by module, as
+                           # aiohttp_socks is only imported when a proxy is configured.
+                           or type(exception).__module__.startswith("aiohttp_socks"))
+        if never_connected:
+            return False
+        status = _HTTP_STATUS_PATTERN.search(str(exception))
+        if status is None or int(status.group(1)) >= 500:
             return True
-        text = str(exception)
-        if "HTTP status is 5" in text:
-            return True
-        return f'"code":{CONSTANTS.REQUEST_ID_USED_ERROR_CODE}' in text.replace(" ", "")
+        return WazirxPerpetualDerivative._error_code(exception) == CONSTANTS.REQUEST_ID_USED_ERROR_CODE
+
+    async def _handle_update_error_for_active_order(self, order: InFlightOrder, error: Exception):
+        if order.client_order_id in self._unconfirmed_orders:
+            # The order tracker gives an order up after a few failed status checks, but
+            # this one may not have been sent, or be listed, yet.
+            self.logger().debug(f"Order {order.client_order_id} is not confirmed yet: {error}")
+            return
+        await super()._handle_update_error_for_active_order(order, error)
 
     # ---- exchange info / trading rules ---------------------------------------
 
@@ -366,6 +403,15 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
             return None
         return int(utils.to_decimal(symbol_info.get("maxLeverage")))
 
+    def max_market_order_size(self, trading_pair: str) -> Optional[Decimal]:
+        """
+        Largest MARKET order WazirX accepts. On many contracts it is below the limit
+        for LIMIT orders, which is the one the trading rule carries.
+        """
+        market_filter = utils.get_filter(self._symbol_info.get(trading_pair) or {}, "market_qty_size") or {}
+        maximum = utils.to_decimal(market_filter.get("maxQty"))
+        return maximum if maximum > 0 else None
+
     # ---- fees ---------------------------------------------------------------
 
     def _get_fee(self,
@@ -386,6 +432,26 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
 
     # ---- orders --------------------------------------------------------------
 
+    async def _place_order_and_process_update(self, order: InFlightOrder, **kwargs) -> Optional[str]:
+        order_id = order.client_order_id
+        try:
+            exchange_order_id = await super()._place_order_and_process_update(order=order, **kwargs)
+            cancel_now = order_id in self._cancel_once_confirmed
+        except _CreateUnconfirmed as error:
+            self.logger().warning(f"{error} It stays pending and the status poll keeps looking for it.")
+            return None
+        except Exception:
+            if order.is_cancelled:
+                # The cancel has settled the order; reporting a failure too would
+                # give strategies two endings for it.
+                return None
+            raise
+        finally:
+            self._cancel_once_confirmed.discard(order_id)
+        if cancel_now and order.is_open:
+            await self._execute_order_cancel(order)
+        return exchange_order_id
+
     async def _place_order(self,
                            order_id: str,
                            trading_pair: str,
@@ -395,6 +461,38 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
                            price: Decimal,
                            position_action: PositionAction = PositionAction.NIL,
                            **kwargs) -> Tuple[str, float]:
+        self._unsent_orders.add(order_id)
+        self._unconfirmed_orders.add(order_id)
+        try:
+            data = await self._create_order_data(
+                order_id, trading_pair, amount, trade_type, order_type, price, position_action)
+            response = await self._create_order_on_exchange(order_id, data)
+        finally:
+            self._unsent_orders.discard(order_id)
+            self._unconfirmed_orders.discard(order_id)
+
+        if str(response.get("status", "")).lower() == "reject":
+            raise IOError(f"WazirX rejected order {order_id}: {response}")
+
+        exchange_order_id = str(response["id"])
+        created = response.get("createdTime")
+        transact_time = float(created) * 1e-3 if created else self._time_synchronizer.time()
+        return exchange_order_id, transact_time
+
+    async def _create_order_data(self,
+                                 order_id: str,
+                                 trading_pair: str,
+                                 amount: Decimal,
+                                 trade_type: TradeType,
+                                 order_type: OrderType,
+                                 price: Decimal,
+                                 position_action: PositionAction) -> Dict[str, Any]:
+        maximum = self.max_market_order_size(trading_pair)
+        if order_type is OrderType.MARKET and maximum is not None and amount > maximum:
+            raise ValueError(
+                f"{amount} is above WazirX's maximum of {maximum} for a {trading_pair} MARKET order. "
+                f"Split it, or use a LIMIT order.")
+
         symbol = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
         data: Dict[str, Any] = {
             "requestId": order_id,
@@ -410,35 +508,57 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
             data["positionId"] = await self._position_id_to_close(trading_pair, trade_type)
         else:
             data["leverage"] = self._order_leverage(trading_pair)
+        return data
 
+    async def _create_order_on_exchange(self, order_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
         try:
             async with self._create_order_turn():
+                if order_id not in self._unsent_orders:
+                    raise _OrderNotSent(f"Order {order_id} was cancelled, or the connector stopped, before it was sent.")
+                self._unsent_orders.discard(order_id)
                 response = await self._api_post(
                     path_url=CONSTANTS.ORDER_PATH_URL,
                     data=data,
                     is_auth_required=True,
                     limit_id=CONSTANTS.CREATE_ORDER_LIMIT_ID,
                 )
-        except asyncio.CancelledError:
+            if not isinstance(response, dict) or response.get("id") is None:
+                raise IOError(f"Unreadable reply to order {order_id}: {response}")
+            return response
+        except (asyncio.CancelledError, _OrderNotSent):
             raise
         except Exception as request_error:
             if not self._is_outcome_unknown(request_error):
                 raise
-            self.logger().warning(
-                f"Outcome of order {order_id} is unknown ({request_error}); looking it up by requestId.")
-            response = await self._query_order_by_request_id(order_id)
-            if response is None:
-                raise
+            return await self._confirm_order(order_id, request_error)
 
-        if not isinstance(response, dict) or response.get("id") is None:
-            raise IOError(f"Error submitting order {order_id} to WazirX: {response}")
-        if str(response.get("status", "")).lower() == "reject":
-            raise IOError(f"WazirX rejected order {order_id}: {response}")
-
-        exchange_order_id = str(response["id"])
-        created = response.get("createdTime")
-        transact_time = float(created) * 1e-3 if created else self._time_synchronizer.time()
-        return exchange_order_id, transact_time
+    async def _confirm_order(self, order_id: str, request_error: Exception) -> Dict[str, Any]:
+        """
+        Establishes what became of a create whose outcome is unknown. Returns the
+        order if WazirX has it, and raises ``request_error`` if WazirX still does not
+        know it at the last lookup: one straight after the failure proves nothing.
+        """
+        self.logger().warning(
+            f"Outcome of order {order_id} is unknown ({request_error!r}); looking it up by requestId.")
+        answered = False
+        for delay in CONSTANTS.CREATE_LOOKUP_DELAYS:
+            await self._sleep(delay)
+            tracked_order = self._order_tracker.fetch_order(order_id)
+            if tracked_order is not None and tracked_order.exchange_order_id:
+                # The order stream or the status poll found it first.
+                return {"id": tracked_order.exchange_order_id}
+            try:
+                order = await self._query_order_by_request_id(order_id)
+                answered = True
+            except Exception as lookup_error:
+                self.logger().debug(f"Lookup of order {order_id} failed: {lookup_error!r}")
+                answered = False
+                continue
+            if order is not None:
+                return order
+        if answered:
+            raise request_error
+        raise _CreateUnconfirmed(f"WazirX could not be asked whether it has order {order_id}.")
 
     @contextlib.asynccontextmanager
     async def _create_order_turn(self):
@@ -519,7 +639,22 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
             raise
         return order if isinstance(order, dict) and order.get("id") is not None else None
 
+    async def _execute_order_cancel_and_process_update(self, order: InFlightOrder) -> bool:
+        if order.client_order_id in self._unsent_orders:
+            self._unsent_orders.discard(order.client_order_id)
+            # Awaited, unlike process_order_update, so that the order is settled before
+            # its queued create gets its turn and finds it withdrawn.
+            await self._order_tracker._process_order_update(OrderUpdate(
+                client_order_id=order.client_order_id,
+                trading_pair=order.trading_pair,
+                update_timestamp=self._time(),
+                new_state=OrderState.CANCELED,
+            ))
+            return True
+        return await super()._execute_order_cancel_and_process_update(order)
+
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder) -> bool:
+        unconfirmed = order_id in self._unconfirmed_orders
         params: Dict[str, Any] = {
             "symbol": await self.exchange_symbol_associated_to_pair(trading_pair=tracked_order.trading_pair),
         }
@@ -528,13 +663,24 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
         else:
             params["requestId"] = order_id
 
-        response = await self._api_delete(
-            path_url=CONSTANTS.ORDER_PATH_URL,
-            data=params,
-            is_auth_required=True,
-            limit_id=CONSTANTS.CANCEL_ORDER_LIMIT_ID,
-        )
+        try:
+            response = await self._api_delete(
+                path_url=CONSTANTS.ORDER_PATH_URL,
+                data=params,
+                is_auth_required=True,
+                limit_id=CONSTANTS.CANCEL_ORDER_LIMIT_ID,
+            )
+        except Exception as cancel_error:
+            if not (unconfirmed and self._is_order_not_found_during_cancelation_error(cancel_error)):
+                raise
+            if order_id not in self._unconfirmed_orders:
+                # Confirmed while this cancel was on its way.
+                return await self._place_cancel(order_id, tracked_order)
+            self.logger().info(f"WazirX does not list order {order_id} yet; cancelling it once it does.")
+            self._cancel_once_confirmed.add(order_id)
+            return False
         if isinstance(response, dict) and response.get("id") is not None:
+            self._cancel_once_confirmed.discard(order_id)
             return True
         raise IOError(f"Unexpected response cancelling order {order_id}: {response}")
 
@@ -641,6 +787,8 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
         ``full_snapshot`` drops assets the exchange no longer reports; stream
         frames only carry the assets that changed, so they never drop anything.
         """
+        if full_snapshot:
+            self._native_assets.clear()
         native: Set[str] = set()
         for row in rows:
             if not isinstance(row, dict):
@@ -653,8 +801,13 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
             self._account_available_balances[asset] = free
             self._account_balances[asset] = free + locked
             native.add(asset)
+            # Kept across stream frames, which leave out the assets that did not change.
+            if free + locked > 0:
+                self._native_assets.add(asset)
+            else:
+                self._native_assets.discard(asset)
 
-        published = native | self._publish_derived_balances(native_assets=native, full_snapshot=full_snapshot)
+        published = native | self._publish_derived_balances(full_snapshot=full_snapshot)
 
         if full_snapshot:
             for asset in set(self._account_balances.keys()) - published:
@@ -671,7 +824,7 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
                 derived[quote] = margin
         return derived
 
-    def _publish_derived_balances(self, native_assets: Set[str], full_snapshot: bool) -> Set[str]:
+    def _publish_derived_balances(self, full_snapshot: bool) -> Set[str]:
         """
         Express the margin wallet in a USDT-quoted contract's own currency so the
         budget checker can size collateral for it. Skipped when the wallet holds
@@ -680,7 +833,7 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
         """
         published: Set[str] = set()
         for quote, margin in self._derived_collateral_assets().items():
-            if quote in native_assets:
+            if quote in self._native_assets:
                 continue
             rate = self.margin_conversion_rate(quote, margin)
             if rate is None or rate <= 0:
@@ -706,6 +859,7 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
     # ---- positions -----------------------------------------------------------
 
     async def _update_positions(self):
+        requested_at = time.monotonic()
         records = await self._api_get(
             path_url=CONSTANTS.POSITION_RISK_PATH_URL,
             params={"limit": 1000},
@@ -715,19 +869,20 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
         reported: Set[str] = set()
         for record in records if isinstance(records, list) else []:
             if isinstance(record, dict):
-                pos_key = await self._process_position_record(record)
+                pos_key = await self._process_position_record(record, requested_at)
                 if pos_key is not None:
                     reported.add(pos_key)
 
         # positionRisk lists open positions only, so anything missing is flat. A
         # position closed outside this connector would otherwise stay forever.
         for pos_key, position in list(self._perpetual_trading.account_positions.items()):
-            if pos_key not in reported:
+            if pos_key not in reported and not self._streamed_since(position.trading_pair, requested_at):
                 self._perpetual_trading.remove_position(pos_key)
                 self._position_ids.pop(position.trading_pair, None)
 
     async def _update_positions_for_symbol(self, trading_pair: str):
         symbol = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
+        requested_at = time.monotonic()
         records = await self._api_get(
             path_url=CONSTANTS.POSITION_RISK_PATH_URL,
             params={"symbol": symbol},
@@ -736,7 +891,14 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
         )
         for record in records if isinstance(records, list) else []:
             if isinstance(record, dict):
-                await self._process_position_record(record)
+                await self._process_position_record(record, requested_at)
+
+    def _streamed_since(self, trading_pair: str, requested_at: float) -> bool:
+        """
+        True when the stream updated the position after a REST request started. The
+        reply may predate that update, so it must not overwrite or remove it.
+        """
+        return self._position_stream_times.get(trading_pair, float("-inf")) >= requested_at
 
     async def _trading_pair_for_symbol(self, symbol: Any) -> Optional[str]:
         if not symbol:
@@ -746,14 +908,14 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
         except KeyError:
             return None
 
-    async def _process_position_record(self, record: Dict[str, Any]) -> Optional[str]:
+    async def _process_position_record(self, record: Dict[str, Any], requested_at: float) -> Optional[str]:
         """
         One positionRisk row. ``positionAmt`` is always positive with the
         direction in ``positionType``; there is no unrealised PnL field, so it is
         derived from the mark price. Returns the position key when recorded.
         """
         trading_pair = await self._trading_pair_for_symbol(record.get("symbol"))
-        if trading_pair is None:
+        if trading_pair is None or self._streamed_since(trading_pair, requested_at):
             return None
         size = abs(utils.to_decimal(record.get("positionAmt")))
         side = PositionSide.SHORT if str(record.get("positionType", "")).upper() == CONSTANTS.POSITION_SHORT \
@@ -1045,6 +1207,7 @@ class WazirxPerpetualDerivative(PerpetualDerivativePyBase):
         entry_price = utils.to_decimal(event.get("ep"))
         funding_info = self._perpetual_trading.funding_info.get(trading_pair)
         mark_price = funding_info.mark_price if funding_info is not None else s_decimal_0
+        self._position_stream_times[trading_pair] = time.monotonic()
         self._set_position(
             trading_pair=trading_pair,
             side=side,

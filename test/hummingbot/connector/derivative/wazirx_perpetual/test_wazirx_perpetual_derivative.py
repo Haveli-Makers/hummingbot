@@ -1,7 +1,9 @@
 import asyncio
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import aiohttp
 
 from hummingbot.connector.derivative.position import Position
 from hummingbot.connector.derivative.wazirx_perpetual import wazirx_perpetual_constants as CONSTANTS
@@ -9,6 +11,8 @@ from hummingbot.connector.derivative.wazirx_perpetual.wazirx_perpetual_derivativ
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, TradeType
 from hummingbot.core.data_type.funding_info import FundingInfo
 from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.event.event_logger import EventLogger
+from hummingbot.core.event.events import MarketEvent
 
 BTCINR = {
     "symbol": "BTCINR", "contractType": "PERPETUAL", "contractName": "Bitcoin", "baseAsset": "BTC",
@@ -49,6 +53,11 @@ EXCHANGE_INFO = {
 }
 
 
+UNKNOWN_REQUEST_ID = IOError(
+    'Error executing request GET x. HTTP status is 400. Error: {"code":3020,"message":"Unknown requestId."}')
+BAD_GATEWAY = IOError("Error executing request POST x. HTTP status is 502. Error: N/A")
+
+
 def _order_payload(**overrides):
     payload = {
         "id": 1234567, "symbol": "BTCINR", "status": "INIT", "requestId": "haveliBBIR1",
@@ -65,6 +74,9 @@ class WazirxPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
         super().setUp()
         self.trading_pair = "BTC-INR"
         self.exchange = self._make_exchange([self.trading_pair])
+        delays = patch.object(CONSTANTS, "CREATE_LOOKUP_DELAYS", (0, 0, 0))
+        delays.start()
+        self.addCleanup(delays.stop)
 
     def _make_exchange(self, trading_pairs):
         exchange = WazirxPerpetualDerivative(
@@ -309,14 +321,118 @@ class WazirxPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
     async def test_unknown_create_outcome_that_never_landed_still_fails(self):
         original = IOError("Error executing request POST x. HTTP status is 503. Error: N/A")
         self.exchange._api_post = AsyncMock(side_effect=original)
-        self.exchange._api_get = AsyncMock(side_effect=IOError(
-            'Error executing request GET x. HTTP status is 400. Error: {"code":3020,"message":"Unknown requestId."}'))
+        self.exchange._api_get = AsyncMock(side_effect=UNKNOWN_REQUEST_ID)
         with self.assertRaises(IOError) as context:
             await self.exchange._place_order(
                 order_id="haveliBBIR8", trading_pair=self.trading_pair, amount=Decimal("0.01"),
                 trade_type=TradeType.BUY, order_type=OrderType.LIMIT, price=Decimal("5700000"),
                 position_action=PositionAction.OPEN)
         self.assertIs(original, context.exception)
+        # "Unknown requestId" straight after the failure is not taken as the answer.
+        self.assertEqual(3, self.exchange._api_get.call_count)
+
+    async def _create(self, order_id="haveliBBIR1", amount=Decimal("0.010"), order_type=OrderType.LIMIT):
+        """The path a strategy's buy() takes, failure handling included."""
+        if not self.exchange._trading_rules:
+            await self._load_rules()
+        await self.exchange._create_order(
+            TradeType.BUY, order_id, self.trading_pair, amount, order_type, Decimal("5700000"),
+            position_action=PositionAction.OPEN)
+        await self._settle()
+
+    def _state(self, order_id="haveliBBIR1"):
+        return self.exchange._order_tracker.fetch_order(order_id).current_state
+
+    async def test_order_listed_late_is_found(self):
+        self.exchange._api_post = AsyncMock(side_effect=BAD_GATEWAY)
+        self.exchange._api_get = AsyncMock(side_effect=[UNKNOWN_REQUEST_ID, BAD_GATEWAY, _order_payload(id=999)])
+        await self._create()
+        order = self.exchange.in_flight_orders["haveliBBIR1"]
+        self.assertEqual("999", order.exchange_order_id)
+        self.assertEqual(OrderState.OPEN, order.current_state)
+
+    async def test_order_stays_pending_while_its_outcome_cannot_be_looked_up(self):
+        self.exchange._api_post = AsyncMock(side_effect=BAD_GATEWAY)
+        self.exchange._api_get = AsyncMock(side_effect=BAD_GATEWAY)
+        await self._create()
+        order = self.exchange.in_flight_orders["haveliBBIR1"]
+        self.assertEqual(OrderState.PENDING_CREATE, order.current_state)
+
+        # Still tracked, so the stream or the status poll can settle it.
+        self.exchange._process_order_event({"c": "haveliBBIR1", "i": 8886774, "X": "wait", "z": "0"})
+        await self._settle()
+        self.assertEqual("8886774", order.exchange_order_id)
+        self.assertEqual(OrderState.OPEN, order.current_state)
+
+    async def test_order_the_stream_finds_first_is_not_looked_up_again(self):
+        self.exchange._api_post = AsyncMock(side_effect=BAD_GATEWAY)
+
+        async def stream_answers_first(**kwargs):
+            self.exchange._process_order_event({"c": "haveliBBIR1", "i": 8886774, "X": "wait", "z": "0"})
+            raise UNKNOWN_REQUEST_ID
+
+        self.exchange._api_get = AsyncMock(side_effect=stream_answers_first)
+        await self._create()
+        self.assertEqual(1, self.exchange._api_get.call_count)
+        self.assertEqual("8886774", self.exchange.in_flight_orders["haveliBBIR1"].exchange_order_id)
+
+    async def test_status_poll_does_not_give_up_an_unconfirmed_order(self):
+        order = self._track()
+        self.exchange._api_get = AsyncMock(side_effect=UNKNOWN_REQUEST_ID)
+        self.exchange._unconfirmed_orders.add(order.client_order_id)
+        for _ in range(5):
+            await self.exchange._update_orders()
+        self.assertIn(order.client_order_id, self.exchange.in_flight_orders)
+
+        self.exchange._unconfirmed_orders.clear()
+        for _ in range(5):
+            await self.exchange._update_orders()
+        self.assertNotIn(order.client_order_id, self.exchange.in_flight_orders)
+
+    def test_which_create_errors_leave_the_outcome_unknown(self):
+        def proxy_error():
+            from aiohttp_socks import ProxyConnectionError
+            return ProxyConnectionError("Couldn't connect to proxy")
+
+        not_connected = aiohttp.ClientConnectorError(None, OSError("refused"))
+        for error in (BAD_GATEWAY, asyncio.TimeoutError(), aiohttp.ServerDisconnectedError(),
+                      aiohttp.ClientPayloadError("Response payload is not completed"),
+                      aiohttp.ContentTypeError(MagicMock(), (), message="unexpected mimetype: text/html"),
+                      ValueError("Expecting value: line 1 column 1 (char 0)"),
+                      IOError('HTTP status is 400. Error: {"code":3018,"message":"requestId already used."}')):
+            self.assertTrue(self.exchange._is_outcome_unknown(error), repr(error))
+        for error in (not_connected, proxy_error(),
+                      IOError('HTTP status is 400. Error: {"code":3204,"message":"No balance."}'),
+                      IOError('HTTP status is 429. Error: {"code":2136,"message":"Too many api request"}')):
+            self.assertFalse(self.exchange._is_outcome_unknown(error), repr(error))
+
+    async def test_create_with_a_cut_off_or_unreadable_reply_is_looked_up(self):
+        for number, reply in enumerate((aiohttp.ClientPayloadError("Response payload is not completed"),
+                                        ValueError("Expecting value"), [{}], [None])):
+            order_id = f"haveliBBIR{number}"
+            self.exchange._api_post = AsyncMock(side_effect=reply)
+            self.exchange._api_get = AsyncMock(return_value=_order_payload(id=100 + number, status="WAIT"))
+            await self._create(order_id)
+            self.assertEqual(str(100 + number), self.exchange.in_flight_orders[order_id].exchange_order_id)
+
+    async def test_market_order_above_the_market_limit_is_refused_before_sending(self):
+        # exchangeInfo: 50 BTC for LIMIT orders, 25 for MARKET ones.
+        self.assertEqual(Decimal("25"), self.exchange.max_market_order_size("BTC-INR"))
+        self.assertIsNone(self.exchange.max_market_order_size("DOGE-INR"))
+        self.exchange._api_post = AsyncMock(return_value=_order_payload())
+        for amount, order_type, sent in (("30", OrderType.MARKET, False), ("25", OrderType.MARKET, True),
+                                         ("30", OrderType.LIMIT, True)):
+            self.exchange._api_post.reset_mock()
+            place = self.exchange._place_order(
+                order_id="haveliBBIR11", trading_pair=self.trading_pair, amount=Decimal(amount),
+                trade_type=TradeType.BUY, order_type=order_type, price=Decimal("5700000"),
+                position_action=PositionAction.OPEN)
+            if sent:
+                await place
+            else:
+                with self.assertRaisesRegex(ValueError, "maximum of 25"):
+                    await place
+            self.assertEqual(sent, self.exchange._api_post.called)
 
     async def test_client_errors_are_not_looked_up(self):
         self.exchange._api_post = AsyncMock(side_effect=IOError(
@@ -389,6 +505,77 @@ class WazirxPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
             answer.set()
             await hanging  # its late reply must not release a turn that is no longer its own
         self.assertFalse(self.exchange._create_order_lock.locked())
+
+    async def _queue_behind_a_slow_create(self, answer):
+        """haveliBBIR0 has been sent and awaits `answer`; haveliBBIR1 waits for its turn. Returns the ids sent."""
+        await self._load_rules()
+        sent = []
+
+        async def reply_later(**kwargs):
+            sent.append(kwargs["data"]["requestId"])
+            await answer.wait()
+            return _order_payload(id=len(sent))
+
+        self.exchange._api_post = reply_later
+        self._creates = [asyncio.create_task(self._create(f"haveliBBIR{n}")) for n in range(2)]
+        await self._settle()
+        self.assertEqual(["haveliBBIR0"], sent)
+        return sent
+
+    async def test_order_cancelled_in_the_queue_is_never_sent(self):
+        endings = EventLogger()
+        self.exchange.add_listener(MarketEvent.OrderCancelled, endings)
+        self.exchange.add_listener(MarketEvent.OrderFailure, endings)
+        answer = asyncio.Event()
+        sent = await self._queue_behind_a_slow_create(answer)
+        self.exchange._api_delete = AsyncMock()
+
+        self.assertEqual("haveliBBIR1", await self.exchange._execute_cancel(self.trading_pair, "haveliBBIR1"))
+        self.assertEqual(OrderState.CANCELED, self._state())
+        self.exchange._api_delete.assert_not_called()
+
+        answer.set()
+        await asyncio.gather(*self._creates)
+        self.assertEqual(["haveliBBIR0"], sent)
+        self.assertEqual(["haveliBBIR1"], [event.order_id for event in endings.event_log])  # one ending, not two
+
+    async def test_queued_orders_are_not_sent_once_the_network_stops(self):
+        answer = asyncio.Event()
+        sent = await self._queue_behind_a_slow_create(answer)
+        await self.exchange.stop_network()
+        answer.set()
+        await asyncio.gather(*self._creates)
+        self.assertEqual(["haveliBBIR0"], sent)
+        self.assertEqual(OrderState.FAILED, self._state())
+
+    async def test_cancel_all_leaves_nothing_behind(self):
+        # A bot stop: one create is on its way, so WazirX does not know its id yet, and one is queued.
+        answer = asyncio.Event()
+        sent = await self._queue_behind_a_slow_create(answer)
+        self.exchange._api_delete = AsyncMock(side_effect=UNKNOWN_REQUEST_ID)
+        results = await self.exchange.cancel_all(timeout_seconds=1)
+        self.assertEqual({"haveliBBIR0": False, "haveliBBIR1": True}, {r.order_id: r.success for r in results})
+
+        self.exchange._api_delete = AsyncMock(return_value=_order_payload(status="CANCEL"))
+        answer.set()
+        await asyncio.gather(*self._creates)
+        self.assertEqual(["haveliBBIR0"], sent)
+        self.exchange._api_delete.assert_called_once()  # sent as soon as the create was confirmed
+        self.assertEqual(OrderState.PENDING_CANCEL, self._state("haveliBBIR0"))
+
+    async def test_cancel_overtaken_by_the_create_reply_is_sent_again(self):
+        order = self._track()
+        self.exchange._unconfirmed_orders.add(order.client_order_id)
+
+        async def confirmed_meanwhile(**kwargs):
+            if order.client_order_id in self.exchange._unconfirmed_orders:
+                self.exchange._unconfirmed_orders.discard(order.client_order_id)
+                raise UNKNOWN_REQUEST_ID
+            return _order_payload(status="CANCEL")
+
+        self.exchange._api_delete = AsyncMock(side_effect=confirmed_meanwhile)
+        self.assertTrue(await self.exchange._place_cancel(order.client_order_id, order))
+        self.assertEqual(2, self.exchange._api_delete.call_count)
 
     # ---- cancel / status -----------------------------------------------------------
 
@@ -581,6 +768,17 @@ class WazirxPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
         self.assertIn("BTC", exchange.get_all_balances())
         self.assertEqual(Decimal("50"), exchange.available_balances["USDT"])
 
+    async def test_stream_frame_does_not_replace_a_native_balance_by_a_derived_one(self):
+        exchange = self._make_exchange(["BTC-USDT"])
+        inr_frame = [{"a": "inr", "b": "5100", "l": "0"}]
+        for native, expected in (("7", ("7", "7")), ("0", ("100", "50"))):
+            exchange._api_get = AsyncMock(return_value={"futures": [
+                {"asset": "inr", "free": "10200", "locked": "0"}, {"asset": "usdt", "free": native, "locked": "0"}]})
+            await exchange._update_balances()
+            after_read = exchange.available_balances["USDT"]
+            exchange._apply_wallet_rows(inr_frame, full_snapshot=False)
+            self.assertEqual(tuple(map(Decimal, expected)), (after_read, exchange.available_balances["USDT"]))
+
     # ---- positions --------------------------------------------------------------------
 
     async def test_update_positions(self):
@@ -627,6 +825,38 @@ class WazirxPerpetualDerivativeTests(IsolatedAsyncioWrapperTestCase):
         await self.exchange._process_position_event({**event, "X": "closed", "q": "0"})
         self.assertNotIn(self.trading_pair, self.exchange.account_positions)
         self.assertNotIn(self.trading_pair, self.exchange._position_ids)
+
+    async def _update_positions_with_event_in_flight(self, reply, event):
+        """The stream reports `event` after positionRisk was asked and before it answers with `reply`."""
+        async def stream_overtakes(**kwargs):
+            await self.exchange._process_position_event(event)
+            return reply
+
+        self.exchange._api_get = stream_overtakes
+        await self.exchange._update_positions()
+
+    async def test_older_position_reply_does_not_undo_the_stream(self):
+        opened = {"s": "btcinr", "ep": "5600000", "l": 10, "i": 12345, "X": "open", "ps": "long", "q": "0.015"}
+        old_row = {"id": 12345, "symbol": "BTCINR", "positionAmt": "0.005", "positionType": "LONG",
+                   "entryPrice": "5600000", "markPrice": "5600000", "leverage": "10"}
+
+        # Opened, then grown, while the request was out.
+        for reply in ([], [old_row]):
+            await self._update_positions_with_event_in_flight(reply, opened)
+            self.assertEqual(Decimal("0.015"), self.exchange.account_positions[self.trading_pair].amount)
+            self.assertEqual(12345, self.exchange._position_ids[self.trading_pair])
+
+        # Closed while the request was out.
+        await self._update_positions_with_event_in_flight([old_row], {**opened, "X": "closed", "q": "0"})
+        self.assertNotIn(self.trading_pair, self.exchange.account_positions)
+
+        # The next poll started after the stream's last word, so it counts again.
+        self.exchange._api_get = AsyncMock(return_value=[old_row])
+        await self.exchange._update_positions()
+        self.assertEqual(Decimal("0.005"), self.exchange.account_positions[self.trading_pair].amount)
+        self.exchange._api_get = AsyncMock(return_value=[])
+        await self.exchange._update_positions()
+        self.assertNotIn(self.trading_pair, self.exchange.account_positions)
 
     async def test_leverage_is_validated_locally(self):
         self.assertEqual((True, ""), await self.exchange._set_trading_pair_leverage("BTC-INR", 20))

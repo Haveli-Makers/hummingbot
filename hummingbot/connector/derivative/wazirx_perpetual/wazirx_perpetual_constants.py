@@ -170,6 +170,11 @@ RATE_LIMIT_WINDOW = 1.5
 # a request that hangs cannot hold back a closing order.
 CREATE_ORDER_MAX_HOLD = 5.0
 
+# Seconds to wait before each lookup of an order whose create got no clear answer
+# (15s in all). "Unknown requestId" counts only at the last one, because WazirX may
+# not list a new order straight away.
+CREATE_LOOKUP_DELAYS = (0, 1, 2, 4, 8)
+
 RATE_LIMITS = [
     RateLimit(limit_id=PING_PATH_URL, limit=1, time_interval=RATE_LIMIT_WINDOW),
     RateLimit(limit_id=SERVER_TIME_PATH_URL, limit=1, time_interval=RATE_LIMIT_WINDOW),

@@ -27,6 +27,21 @@ class ZebpayUserAgentRESTPreProcessor(RESTPreProcessorBase):
         return request
 
 
+_connector_proxy_url: Optional[str] = None
+
+
+def set_connector_proxy_url(proxy_url: Optional[str]):
+    """
+    Record the proxy URL Zebpay traffic should use, for the candles feed and any
+    connectors created without settings (e.g. the rate/volume oracles and hm-api's
+    data connectors). The connector's own setting takes precedence, then the
+    ZEBPAY_PROXY_URL environment variable, then this recorded value.
+    """
+    global _connector_proxy_url
+    if proxy_url:
+        _connector_proxy_url = proxy_url
+
+
 def resolve_proxy_url(explicit: Optional[str] = "") -> Optional[str]:
     """
     The proxy URL Zebpay traffic should use, or None to connect directly.
